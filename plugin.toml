@@ -1,0 +1,198 @@
+id = "brunornasc.wildfly"
+name = "WildFly"
+version = "0.1.0"
+description = "Manage one isolated WildFly instance per project: versions, Run/Debug, deploy status, live server.log/queries.log and Hibernate SQL binding."
+authors = ["Bruno Rodrigues <brunornasc@gmail.com>"]
+license = "Apache-2.0"
+change-notes = "0.1.0 — first release."
+categories = ["tools"]
+icon = "icon.svg"
+icon-dark = "icon-dark.svg"
+engines.openidea = "^1.15"
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-command:*",
+  "on-view:overview",
+  "on-view:logs",
+  "on-view:errors",
+  "on-view:config",
+  "on-view:versions",
+  "on-event:run-exited",
+  "on-event:terminal-exited",
+  "on-event:files-changed",
+  "on-schedule:60",
+]
+
+[capabilities]
+# project.read  — project root, find artifacts (war/ear)
+# storage       — per-project configuration and server status
+# events        — run/terminal completion, log file changes, periodic refresh
+# process:*     — java starts the server, curl/unzip install a distribution
+required = [
+  "project.read",
+  "storage",
+  "events",
+  "process:java",
+  "process:curl",
+  "process:unzip",
+]
+optional = [
+  "net:api.github.com", # live list of WildFly releases (built-in catalogue otherwise)
+  "process:tail",       # native `tail -f` log tabs
+  "clipboard",          # copy bound/native queries
+]
+
+[[contributes.views]]
+id = "overview"
+title = "WildFly"
+# Square bird icon: a wide wordmark is unreadable in the tool-window sidebar.
+icon = "icon-sidebar.svg"
+location = "bottom"
+group = "wildfly"
+
+[[contributes.views]]
+id = "logs"
+title = "Logs"
+location = "bottom"
+group = "wildfly"
+
+[[contributes.views]]
+id = "errors"
+title = "Errors"
+location = "bottom"
+group = "wildfly"
+
+[[contributes.views]]
+id = "config"
+title = "Configuration"
+location = "bottom"
+group = "wildfly"
+
+[[contributes.views]]
+id = "versions"
+title = "Versions"
+location = "bottom"
+group = "wildfly"
+
+[[contributes.commands]]
+id = "overview"
+title = "WildFly: Overview"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "run"
+title = "WildFly: Run"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "debug"
+title = "WildFly: Debug"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "stop"
+title = "WildFly: Stop server"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "status"
+title = "WildFly: Status"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "versions"
+title = "WildFly: Select version"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "install"
+title = "WildFly: Download and install version"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "configure"
+title = "WildFly: Configure startup"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "deploy"
+title = "WildFly: Deploy artifact"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "logs"
+title = "WildFly: Live logs"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "errors"
+title = "WildFly: Error list"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "tail-server"
+title = "WildFly: Tail server.log"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "tail-queries"
+title = "WildFly: Tail queries.log"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "queries"
+title = "WildFly: Hibernate queries"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "bind-query"
+title = "WildFly: Bind query values"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "native-query"
+title = "WildFly: Convert JPQL query to native SQL"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "configure-logging"
+title = "WildFly: Enable queries.log (Hibernate logging)"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "import-idea"
+title = "WildFly: Import IntelliJ settings (.idea)"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "refresh"
+title = "WildFly: Refresh"
+category = "WildFly"
+
+[[contributes.menus]]
+menu = "tools"
+command = "overview"
+
+[[contributes.menus]]
+menu = "tools"
+command = "run"
+
+[[contributes.menus]]
+menu = "tools"
+command = "debug"
+
+[[contributes.menus]]
+menu = "tools"
+command = "import-idea"
+
+[[contributes.statusBar]]
+id = "wildfly"
+text = "WildFly"
+tooltip = "WildFly: server status"
+command = "overview"
+
+[[contributes.runConfigurations]]
+files = ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "build.xml", "wildfly.json", ".wildfly"]
+
+[contributes.settings]
+schema = "settings.schema.json"

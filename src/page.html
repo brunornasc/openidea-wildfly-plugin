@@ -1,0 +1,269 @@
+<style>
+  body { margin: 0; }
+  .wf {
+    display: grid;
+    grid-template-rows: auto auto minmax(0, 1fr);
+    gap: 6px;
+    padding: 8px;
+    height: calc(100vh - 16px);
+    box-sizing: border-box;
+    color: var(--openidea-fg);
+    font-family: var(--openidea-font-ui, system-ui, sans-serif);
+    font-size: 12px;
+  }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .bar .grow { flex: 1; min-width: 120px; }
+  button, select, input[type="text"] {
+    font-family: inherit; font-size: 12px;
+    color: var(--openidea-fg);
+    background: var(--openidea-bg-elevated, transparent);
+    border: 1px solid var(--openidea-border);
+    border-radius: 4px; padding: 3px 8px; outline: none;
+  }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--openidea-bg-hover); }
+  button.active { border-color: var(--openidea-accent); color: var(--openidea-accent); }
+  input[type="text"] { background: var(--openidea-bg-input, transparent); }
+  label { display: inline-flex; gap: 4px; align-items: center; color: var(--openidea-fg-muted); }
+  .status { color: var(--openidea-fg-muted); min-height: 16px; }
+  .pane {
+    overflow: auto; min-height: 0;
+    border: 1px solid var(--openidea-border); border-radius: 4px;
+    background: var(--openidea-bg, transparent);
+  }
+  .line {
+    display: grid; grid-template-columns: 52px 42px 120px minmax(0, 1fr);
+    gap: 8px; padding: 1px 6px;
+    font-family: var(--openidea-font-mono, ui-monospace, monospace);
+    white-space: pre-wrap; word-break: break-word;
+    border-bottom: 1px solid var(--openidea-border);
+  }
+  .line:hover { background: var(--openidea-bg-hover); }
+  .line .ln { color: var(--openidea-fg-muted); text-align: right; }
+  .lv { font-weight: 600; }
+  .ERROR, .FATAL { color: var(--openidea-danger); }
+  .WARN { color: var(--openidea-warning); }
+  .DEBUG, .TRACE { color: var(--openidea-fg-muted); }
+  .line .code { color: var(--openidea-info); }
+  .query {
+    display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 8px;
+    align-items: start; padding: 6px; border-bottom: 1px solid var(--openidea-border);
+  }
+  .query code { font-family: var(--openidea-font-mono, monospace); word-break: break-word; white-space: pre-wrap; }
+  .query .ops { display: flex; gap: 4px; }
+  .result { padding: 6px; border-top: 1px solid var(--openidea-border); }
+  .result textarea {
+    width: 100%; box-sizing: border-box; min-height: 64px;
+    font-family: var(--openidea-font-mono, monospace); font-size: 12px;
+    color: var(--openidea-fg); background: var(--openidea-bg-input, transparent);
+    border: 1px solid var(--openidea-border); border-radius: 4px;
+  }
+  .hidden { display: none !important; }
+  .empty { padding: 12px; color: var(--openidea-fg-muted); }
+</style>
+<div class="wf">
+  <div class="bar">
+    <button id="tab-server" class="active" data-tab="server">server.log</button>
+    <button id="tab-queries-log" data-tab="queries-log">queries.log</button>
+    <button id="tab-queries" data-tab="queries" data-i18n>Hibernate queries</button>
+    <select id="level" title="Minimum level" data-i18n-title="Minimum level">
+      <option>ALL</option><option>TRACE</option><option>DEBUG</option>
+      <option>INFO</option><option>WARN</option><option>ERROR</option><option>FATAL</option>
+    </select>
+    <input
+      class="grow"
+      id="text"
+      type="text"
+      placeholder="Filter by text"
+      data-i18n-ph="Filter by text"
+    />
+    <input
+      class="grow"
+      id="term"
+      type="text"
+      placeholder="Term / code (WFLYSRV, hibernate)"
+      data-i18n-ph="Term / code (WFLYSRV, hibernate)"
+    />
+    <label><input id="case" type="checkbox" /> Aa</label>
+    <label><input id="live" type="checkbox" checked /> <span data-i18n>Live</span></label>
+    <button
+      id="tail"
+      title="Open a native log tab with tail -f"
+      data-i18n-title="Open a native log tab with tail -f"
+      data-i18n
+    >Tail native</button>
+    <button id="clear" data-i18n>Clear</button>
+  </div>
+  <div id="status" class="status"></div>
+  <div id="log" class="pane"></div>
+  <div id="queries" class="pane hidden"></div>
+  <div id="result" class="result hidden">
+    <textarea id="result-text" readonly></textarea>
+    <span id="result-note"></span>
+  </div>
+</div>
+<script>
+  const START = "__START__";
+  const startup = typeof START === "object" && START ? START : {};
+  const catalog = startup.i18n || {};
+  const T = (text) =>
+    (Object.prototype.hasOwnProperty.call(catalog, text) && catalog[text]) || text;
+  const TF = (text, values) => {
+    let out = T(text);
+    for (const [key, value] of Object.entries(values)) {
+      out = out.split(`{${key}}`).join(String(value));
+    }
+    return out;
+  };
+  function applyI18n() {
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      const en = el.dataset.i18n || el.textContent.trim();
+      el.dataset.i18n = en;
+      el.textContent = T(en);
+    });
+    document.querySelectorAll("[data-i18n-ph]").forEach((el) => {
+      const en = el.dataset.i18nPh || el.placeholder;
+      el.dataset.i18nPh = en;
+      el.placeholder = T(en);
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+      const en = el.dataset.i18nTitle || el.title;
+      el.dataset.i18nTitle = en;
+      el.title = T(en);
+    });
+    document.documentElement.lang = Object.keys(catalog).length ? "pt-BR" : "en";
+  }
+  applyI18n();
+  const $ = (id) => document.getElementById(id);
+  const post = (message) => openidea.postMessage(JSON.stringify(message));
+  const esc = (text) => String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const store = { server: [], "queries-log": [] };
+  let tab = "server";
+  let queries = [];
+  let timer = 0;
+
+  function filter() {
+    return {
+      text: $("text").value,
+      term: $("term").value,
+      level: $("level").value,
+      caseSensitive: $("case").checked,
+    };
+  }
+
+  function render() {
+    const pane = $("log");
+    const lines = store[tab] || [];
+    if (!lines.length) {
+      pane.innerHTML = `<div class="empty">${esc(T("No lines yet. Waiting for the server…"))}</div>`;
+      return;
+    }
+    pane.innerHTML = lines.map((line) =>
+      `<div class="line"><span class="ln">${line.no || ""}</span>` +
+      `<span class="lv ${esc(line.level)}">${esc(line.level)}</span>` +
+      `<span class="code">${esc(line.code)}</span>` +
+      `<span>${esc(line.message)}</span></div>`
+    ).join("");
+    pane.scrollTop = pane.scrollHeight;
+  }
+
+  function renderQueries() {
+    const pane = $("queries");
+    if (!queries.length) {
+      pane.innerHTML = `<div class="empty">${esc(
+        T("No Hibernate queries captured. Check that the org.hibernate.SQL appender is active."),
+      )}</div>`;
+      return;
+    }
+    pane.innerHTML = queries.map((q) =>
+      `<div class="query"><span>#${q.id}</span><code>${esc(q.sql)}</code>` +
+      `<span class="ops"><button data-op="bind" data-id="${q.id}">${esc(T("Binding"))}</button>` +
+      `<button data-op="native" data-id="${q.id}">${esc(T("Native"))}</button></span></div>` +
+      (q.binds && q.binds.length ? `<div class="query"><span></span><code>binds: ${esc(q.binds.join(" | "))}</code><span></span></div>` : "")
+    ).join("");
+    pane.querySelectorAll("button[data-op]").forEach((button) => {
+      button.onclick = () => post({ op: button.dataset.op, id: Number(button.dataset.id) });
+    });
+  }
+
+  function setTab(next) {
+    tab = next;
+    ["server", "queries-log", "queries"].forEach((name) => {
+      const button = $("tab-" + name);
+      if (button) button.classList.toggle("active", name === tab);
+    });
+    $("log").classList.toggle("hidden", tab === "queries");
+    $("queries").classList.toggle("hidden", tab !== "queries");
+    if (tab === "queries") renderQueries(); else render();
+  }
+
+  function poll() {
+    if ($("live").checked) post({ op: "poll" });
+  }
+
+  function sendFilter() {
+    store.server = [];
+    store["queries-log"] = [];
+    render();
+    post({ op: "filter", filter: filter() });
+  }
+
+  ["tab-server", "tab-queries-log", "tab-queries"].forEach((id) => {
+    $(id).onclick = () => setTab(id.replace("tab-", ""));
+  });
+  ["text", "term", "level", "case"].forEach((id) => {
+    $(id).onchange = sendFilter;
+    if (id === "text" || id === "term") $(id).oninput = () => { clearTimeout(window._wfFilter); window._wfFilter = setTimeout(sendFilter, 250); };
+  });
+  $("clear").onclick = () => { post({ op: "clear" }); };
+  $("tail").onclick = () => post({ op: "tail", source: tab === "queries-log" ? "queries.log" : "server.log" });
+
+  openidea.onMessage((raw) => {
+    let message;
+    try { message = JSON.parse(raw); } catch (_) { return; }
+    switch (message.op) {
+      case "reset":
+        store.server = [];
+        store["queries-log"] = [];
+        render();
+        break;
+      case "lines": {
+        const key = message.source === "server.log" ? "server" : "queries-log";
+        const list = store[key];
+        for (const line of message.lines || []) list.push(line);
+        const max = (startup.tailLines || 500) * 2;
+        if (list.length > max) list.splice(0, list.length - max);
+        if (tab === key) render();
+        break;
+      }
+      case "status":
+        $("status").textContent = message.text || "";
+        break;
+      case "queries":
+        queries = message.queries || [];
+        if (tab === "queries") renderQueries();
+        break;
+      case "bound":
+      case "native":
+        $("result").classList.remove("hidden");
+        $("result-text").value = message.sql || "";
+        $("result-note").textContent = message.note || "";
+        break;
+      case "error":
+        $("status").textContent = message.error || "";
+        break;
+    }
+  });
+
+  if (startup.filter) {
+    $("text").value = startup.filter.text || "";
+    $("term").value = startup.filter.term || "";
+    $("level").value = startup.filter.level || "ALL";
+    $("case").checked = !!startup.filter.caseSensitive;
+  }
+  $("status").textContent = startup.status || "";
+  setTab("server");
+  sendFilter();
+  const pollMs = Math.max(250, Number(startup.pollMs) || 1000);
+  timer = setInterval(poll, pollMs);
+</script>

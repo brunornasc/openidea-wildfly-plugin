@@ -1,0 +1,36 @@
+{
+  "properties": {
+    "language": {
+      "type": "string",
+      "title": "Plugin language",
+      "enum": ["auto", "en-US", "pt-BR"],
+      "default": "auto"
+    },
+    "defaultVersion": {
+      "type": "string",
+      "title": "Default WildFly version",
+      "default": "37.0.1.Final"
+    },
+    "tailLines": {
+      "type": "integer",
+      "title": "Lines kept in the log viewer",
+      "default": 500
+    },
+    "pollMs": {
+      "type": "integer",
+      "title": "Log refresh interval (ms)",
+      "default": 1000
+    },
+    "downloadUrl": {
+      "type": "string",
+      "title": "Download URL template ({version} is replaced)",
+      "default": "https://github.com/wildfly/wildfly/releases/download/{version}/wildfly-{version}.zip"
+    },
+    "hibernateSource": {
+      "type": "string",
+      "title": "Hibernate query source",
+      "enum": ["queries.log", "server.log", "auto"],
+      "default": "auto"
+    }
+  }
+}

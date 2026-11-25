@@ -1,0 +1,607 @@
+//! Hibernate query capture from `queries.log` (or `server.log`), binding of
+//! the logged parameters into an executable SQL statement, and a heuristic
+//! JPQL -> native SQL conversion.
+
+use crate::i18n;
+use crate::logs;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BindValue {
+    pub index: usize,
+    pub name: Option<String>,
+    pub type_hint: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    pub id: usize,
+    /// SQL/HQL exactly as Hibernate logged it.
+    pub sql: String,
+    pub binds: Vec<BindValue>,
+    /// 1-based line of the query in the log.
+    pub line: usize,
+    /// Whether `sql` looks like JPQL/HQL rather than the SQL Hibernate logs.
+    pub jpql: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeQuery {
+    pub sql: String,
+    pub converted: bool,
+    pub note: String,
+}
+
+/// Recognises the SQL/HQL lines Hibernate writes, in the several formats used
+/// by WildFly's bundled Hibernate versions.
+pub fn parse_queries(text: &str) -> Vec<Query> {
+    let mut queries: Vec<Query> = Vec::new();
+    let mut current: Option<Query> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let clean = clean_line(raw);
+        if let Some(sql) = sql_line(&clean) {
+            if let Some(query) = current.take() {
+                queries.push(query);
+            }
+            current = Some(Query {
+                id: queries.len(),
+                sql,
+                binds: Vec::new(),
+                line: i + 1,
+                ..Query::default()
+            });
+        } else if let Some(bind) = bind_line(&clean) {
+            if let Some(query) = current.as_mut() {
+                query.binds.push(bind);
+            }
+        }
+    }
+    if let Some(query) = current {
+        queries.push(query);
+    }
+    for query in &mut queries {
+        query.jpql = is_jpql(&query.sql);
+    }
+    queries
+}
+
+/// Strips a WildFly log header, a `Hibernate:` prefix or a `HHH000xxx:` code.
+pub fn clean_line(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(line) = logs::parse_line(0, trimmed) {
+        return line.message.trim().to_owned();
+    }
+    let without_prefix = trimmed
+        .split_once("Hibernate: ")
+        .map(|(_, sql)| sql)
+        .unwrap_or(trimmed)
+        .trim()
+        .to_owned();
+    if let Some((head, tail)) = without_prefix.split_once(':') {
+        if head.len() <= 12
+            && head.starts_with("HHH")
+            && head[3..].chars().all(|c| c.is_ascii_digit())
+        {
+            return tail.trim().to_owned();
+        }
+    }
+    without_prefix
+}
+
+fn sql_line(clean: &str) -> Option<String> {
+    let text = clean.trim();
+    if text.len() > 16_000 {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let keyword = [
+        "select ",
+        "select\n",
+        "from ",
+        "insert ",
+        "update ",
+        "delete ",
+        "with ",
+        "merge ",
+        "call ",
+        "create ",
+        "alter ",
+        "drop ",
+        "truncate ",
+    ]
+    .iter()
+    .find(|k| lower.starts_with(**k));
+    keyword.map(|_| text.to_owned())
+}
+
+/// `binding parameter [1] as [VARCHAR] - [bruno]` (Hibernate 5) and
+/// `binding parameter (1: VARCHAR) <- [bruno]` (Hibernate 6), plus named
+/// parameters such as `binding parameter (:name: VARCHAR) <- [bruno]`.
+pub fn bind_line(clean: &str) -> Option<BindValue> {
+    let lower = clean.to_ascii_lowercase();
+    if !lower.contains("binding parameter") && !lower.contains("bind value") {
+        return None;
+    }
+    let (index, name) = parse_index(clean);
+    let type_hint = parse_type(clean);
+    let value = parse_value(clean);
+    Some(BindValue {
+        index,
+        name,
+        type_hint,
+        value,
+    })
+}
+
+fn bracketed(text: &str, from: usize) -> Option<(String, usize)> {
+    let start = text.get(from..)?.find('[')? + from + 1;
+    let end = text.get(start..)?.find(']')? + start;
+    Some((text[start..end].to_owned(), end + 1))
+}
+
+fn parse_index(clean: &str) -> (usize, Option<String>) {
+    // Hibernate 5: binding parameter [1] as ...
+    if let Some(pos) = clean.find('[') {
+        let digits: String = clean[pos + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return (digits.parse().unwrap_or(0), None);
+        }
+    }
+    // Hibernate 6: binding parameter (1: VARCHAR) ... or (:name: VARCHAR) ...
+    if let Some(pos) = clean.find('(') {
+        let inside = &clean[pos + 1..];
+        let token = inside.split([':', ')', ',']).next().unwrap_or("").trim();
+        if token.chars().all(|c| c.is_ascii_digit()) && !token.is_empty() {
+            return (token.parse().unwrap_or(0), None);
+        }
+        let name = token.trim_start_matches(':').trim();
+        if !name.is_empty() {
+            return (0, Some(name.to_owned()));
+        }
+    }
+    (0, None)
+}
+
+fn parse_type(clean: &str) -> String {
+    if let Some(pos) = clean.find(" as [") {
+        if let Some((value, _)) = bracketed(clean, pos + 4) {
+            return value;
+        }
+    }
+    if let Some(pos) = clean.find('(') {
+        if let Some(end) = clean[pos + 1..].find(')') {
+            let inside = &clean[pos + 1..pos + 1 + end];
+            if let Some((_, tail)) = inside.split_once(':') {
+                return tail.split(',').next().unwrap_or("").trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_value(clean: &str) -> String {
+    let Some(open) = clean.rfind('[') else {
+        return String::new();
+    };
+    let Some(close_rel) = clean[open + 1..].find(']') else {
+        return String::new();
+    };
+    clean[open + 1..open + 1 + close_rel].trim().to_owned()
+}
+
+/// Replaces `?`, `?N` and `:name` placeholders with the logged values. Values
+/// of textual/date types are quoted as SQL literals; numbers stay unquoted.
+pub fn bind_query(query: &Query) -> String {
+    let chars: Vec<char> = query.sql.chars().collect();
+    let mut out = String::with_capacity(query.sql.len() + 32);
+    let mut sequential = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '?' => {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let index = if j > i + 1 {
+                    let digits: String = chars[i + 1..j].iter().collect();
+                    digits.parse::<usize>().unwrap_or(0).saturating_sub(1)
+                } else {
+                    sequential
+                };
+                out.push_str(&literal(query.binds.get(index)));
+                sequential += 1;
+                i = j;
+            }
+            ':' => {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    let name: String = chars[i + 1..j].iter().collect();
+                    let bind = query
+                        .binds
+                        .iter()
+                        .find(|b| b.name.as_deref() == Some(name.as_str()));
+                    if let Some(bind) = bind {
+                        out.push_str(&literal(Some(bind)));
+                    } else {
+                        out.push(':');
+                        out.push_str(&name);
+                    }
+                    i = j;
+                } else {
+                    out.push(':');
+                    i += 1;
+                }
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn literal(bind: Option<&BindValue>) -> String {
+    let Some(bind) = bind else {
+        return "?".into();
+    };
+    let value = bind.value.trim();
+    if value.is_empty()
+        || value == "null"
+        || value == "<null>"
+        || value.eq_ignore_ascii_case("null")
+    {
+        return "NULL".into();
+    }
+    let hint = bind.type_hint.to_ascii_uppercase();
+    let textual = [
+        "CHAR", "TEXT", "STRING", "DATE", "TIME", "CLOB", "UUID", "ENUM", "BINARY", "BLOB", "JSON",
+    ]
+    .iter()
+    .any(|t| hint.contains(t));
+    if textual {
+        return format!("'{}'", value.replace('\'', "''"));
+    }
+    if hint.contains("BOOLEAN") || hint == "BIT" {
+        return if value.eq_ignore_ascii_case("true") || value == "1" {
+            "1".into()
+        } else {
+            "0".into()
+        };
+    }
+    if [
+        "INT", "LONG", "SHORT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "BYTE", "NUMBER",
+    ]
+    .iter()
+    .any(|t| hint.contains(t))
+    {
+        return value.into();
+    }
+    // Without a type hint, infer from the value.
+    if value.parse::<f64>().is_ok() {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
+/// Whether `sql` looks like JPQL/HQL. Hibernate itself logs SQL, so this is
+/// mostly for queries pasted into `queries.log` by an application logger.
+pub fn is_jpql(sql: &str) -> bool {
+    let lower = sql.trim().to_ascii_lowercase();
+    if lower.contains(" join fetch ") || lower.starts_with("select new ") {
+        return true;
+    }
+    let from = lower.find(" from ").map(|p| p + 6).unwrap_or_else(|| {
+        if lower.starts_with("from ") {
+            5
+        } else {
+            return 0;
+        }
+    });
+    if from == 0 {
+        return false;
+    }
+    let entity: String = sql[from..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')')
+        .collect();
+    let first = entity.chars().next().unwrap_or(' ');
+    first.is_ascii_uppercase() && !entity.contains('_') && !entity.contains('.')
+}
+
+/// Heuristic JPQL -> SQL. Entity names become snake_case plural table names and
+/// `alias.property` becomes `alias.snake_case_property`. A faithful conversion
+/// needs JPA metadata (`@Table`/`@Column`), so the result is a starting point
+/// the developer reviews — never a promise that the mapping is exact.
+pub fn to_native(sql: &str) -> NativeQuery {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if !is_jpql(trimmed) {
+        return NativeQuery {
+            sql: trimmed.to_owned(),
+            converted: false,
+            note: i18n::t("Hibernate already logs native SQL; no conversion needed."),
+        };
+    }
+    let rewritten = rewrite_constructor(trimmed);
+    let mut words: Vec<String> = rewritten
+        .split_whitespace()
+        .map(|w| w.to_owned())
+        .filter(|w| !w.eq_ignore_ascii_case("fetch") && !w.eq_ignore_ascii_case("as"))
+        .collect();
+    let mut alias = String::new();
+    if let Some(i) = words.iter().position(|w| w.eq_ignore_ascii_case("from")) {
+        if let Some(entity) = words.get(i + 1).cloned() {
+            let entity = entity
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                .to_owned();
+            if !entity.is_empty() {
+                words[i + 1] = table_name(&entity);
+            }
+        }
+        let next = words.get(i + 2).cloned().unwrap_or_default();
+        if !next.is_empty() && !is_keyword(&next) {
+            alias = next
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .to_owned();
+        } else {
+            alias = "t0".into();
+            words.insert(i + 2, alias.clone());
+        }
+        for j in 0..words.len() {
+            if words[j].eq_ignore_ascii_case("join") {
+                if let Some(entity) = words.get(j + 1).cloned() {
+                    if !entity.contains('.')
+                        && entity
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                    {
+                        words[j + 1] = table_name(&entity);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = convert_paths(&words.join(" "));
+    if !alias.is_empty() {
+        out = out.replacen(
+            &format!("select {alias} "),
+            &format!("select {alias}.* "),
+            1,
+        );
+    }
+    NativeQuery {
+        sql: out,
+        converted: true,
+        note: i18n::t("Heuristic conversion: check table/column names (@Table/@Column) and JOINs."),
+    }
+}
+
+fn is_keyword(word: &str) -> bool {
+    let w = word
+        .trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_lowercase();
+    matches!(
+        w.as_str(),
+        "where"
+            | "join"
+            | "left"
+            | "inner"
+            | "outer"
+            | "on"
+            | "order"
+            | "group"
+            | "having"
+            | "union"
+            | "set"
+            | "and"
+            | "or"
+            | "asc"
+            | "desc"
+            | "limit"
+            | "offset"
+            | "fetch"
+            | "select"
+            | "from"
+            | "cross"
+            | "full"
+    ) || w.is_empty()
+}
+
+fn rewrite_constructor(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let Some(pos) = lower.find("select new ") else {
+        return text.to_owned();
+    };
+    let after = pos + "select new ".len();
+    let Some(open_rel) = text[after..].find('(') else {
+        return text.to_owned();
+    };
+    let open = after + open_rel;
+    let Some(close_rel) = text[open + 1..].find(')') else {
+        return text.to_owned();
+    };
+    let close = open + 1 + close_rel;
+    let args = text[open + 1..close]
+        .split(',')
+        .map(|arg| convert_paths(arg.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}select {}{}", &text[..pos], args, &text[close + 1..])
+}
+
+/// `alias.firstName` -> `alias.first_name`, leaving other text untouched.
+pub fn convert_paths(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let first: String = chars[start..i].iter().collect();
+            if i < chars.len()
+                && chars[i] == '.'
+                && i + 1 < chars.len()
+                && chars[i + 1].is_ascii_alphanumeric()
+            {
+                let j = i + 1;
+                let mut k = j;
+                while k < chars.len() && (chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
+                    k += 1;
+                }
+                let property: String = chars[j..k].iter().collect();
+                out.push_str(&first);
+                out.push('.');
+                out.push_str(&snake_case(&property));
+                i = k;
+            } else {
+                out.push_str(&first);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn snake_case(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+pub fn table_name(entity: &str) -> String {
+    let bare = entity.rsplit('.').next().unwrap_or(entity);
+    let snake = snake_case(bare);
+    if snake.ends_with('s') {
+        snake
+    } else {
+        format!("{snake}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HIBERNATE_5: &str = "\
+Hibernate: select user0_.id, user0_.name from users user0_ where user0_.name=? and user0_.age>?
+binding parameter [1] as [VARCHAR] - [bruno]
+binding parameter [2] as [INTEGER] - [30]
+Hibernate: insert into users (name, age) values (?, ?)
+binding parameter [1] as [VARCHAR] - [O'Brien]
+binding parameter [2] as [INTEGER] - [null]
+";
+
+    const HIBERNATE_6: &str = "\
+2026-11-25 10:15:31,001 DEBUG [org.hibernate.SQL] (default task-1) select u1_0.id,u1_0.name from users u1_0 where u1_0.name=?
+2026-11-25 10:15:31,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (1: VARCHAR) <- [bruno]
+";
+
+    #[test]
+    fn captures_queries_and_binds_both_hibernate_formats() {
+        let five = parse_queries(HIBERNATE_5);
+        assert_eq!(five.len(), 2);
+        assert_eq!(five[0].binds.len(), 2);
+        assert_eq!(five[0].binds[0].index, 1);
+        assert_eq!(five[0].binds[0].type_hint, "VARCHAR");
+        assert_eq!(five[0].binds[0].value, "bruno");
+        let six = parse_queries(HIBERNATE_6);
+        assert_eq!(six.len(), 1);
+        assert_eq!(six[0].binds[0].value, "bruno");
+        assert_eq!(six[0].binds[0].type_hint, "VARCHAR");
+    }
+
+    #[test]
+    fn binding_produces_executable_sql() {
+        let five = parse_queries(HIBERNATE_5);
+        assert_eq!(
+            bind_query(&five[0]),
+            "select user0_.id, user0_.name from users user0_ where user0_.name='bruno' and user0_.age>30"
+        );
+        assert_eq!(
+            bind_query(&five[1]),
+            "insert into users (name, age) values ('O''Brien', NULL)"
+        );
+    }
+
+    #[test]
+    fn named_parameters_are_bound() {
+        let query = Query {
+            sql: "select u.name from User u where u.name=:name and u.age>:age".into(),
+            binds: vec![
+                BindValue {
+                    name: Some("name".into()),
+                    type_hint: "VARCHAR".into(),
+                    value: "bruno".into(),
+                    ..BindValue::default()
+                },
+                BindValue {
+                    name: Some("age".into()),
+                    type_hint: "INTEGER".into(),
+                    value: "18".into(),
+                    ..BindValue::default()
+                },
+            ],
+            ..Query::default()
+        };
+        assert_eq!(
+            bind_query(&query),
+            "select u.name from User u where u.name='bruno' and u.age>18"
+        );
+    }
+
+    #[test]
+    fn jpql_is_detected_and_converted_heuristically() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let jpql = "select u from User u where u.firstName=:name and u.active=?1";
+        assert!(is_jpql(jpql));
+        let native = to_native(jpql);
+        assert!(native.converted);
+        assert!(native.sql.contains("from users u"), "{}", native.sql);
+        assert!(native.sql.contains("u.first_name"), "{}", native.sql);
+        assert!(native.sql.contains("select u.*"), "{}", native.sql);
+        assert!(!is_jpql("select u1_0.id from users u1_0 where u1_0.name=?"));
+    }
+
+    #[test]
+    fn native_sql_is_left_alone() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let sql = "select id, name from users where name=?";
+        let native = to_native(sql);
+        assert!(!native.converted);
+        assert_eq!(native.sql, sql);
+    }
+
+    #[test]
+    fn table_and_column_names() {
+        assert_eq!(table_name("OrderItem"), "order_items");
+        assert_eq!(table_name("com.acme.Users"), "users");
+        assert_eq!(snake_case("firstName"), "first_name");
+        assert_eq!(
+            convert_paths("u.firstName=? and o.totalPrice>10"),
+            "u.first_name=? and o.total_price>10"
+        );
+    }
+}
