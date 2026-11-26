@@ -11,6 +11,11 @@
       "title": "Default WildFly version",
       "default": "37.0.1.Final"
     },
+    "localZip": {
+      "type": "string",
+      "title": "Local WildFly ZIP (absolute path; skips the download)",
+      "default": ""
+    },
     "tailLines": {
       "type": "integer",
       "title": "Lines kept in the log viewer",
@@ -31,6 +36,11 @@
       "title": "Hibernate query source",
       "enum": ["queries.log", "server.log", "auto"],
       "default": "auto"
+    },
+    "autoDeploySingle": {
+      "type": "boolean",
+      "title": "Deploy the only artifact without asking",
+      "default": false
     }
   }
 }

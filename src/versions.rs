@@ -183,49 +183,82 @@ pub fn list_versions() -> Vec<String> {
 }
 
 /// Whether the project's WildFly distribution has already been extracted.
+/// Only `jboss-modules.jar` and the `standalone/configuration` directory are
+/// required: these are what `java … org.jboss.as.standalone` actually needs.
+/// The shell scripts are optional (Windows uses `.bat`, some packs omit them).
 pub fn installed(paths: &Paths) -> bool {
-    host::fs::stat(&paths.jboss_modules).is_ok() && host::fs::stat(&paths.standalone_script).is_ok()
+    installation_problem(paths).is_none()
+}
+
+/// Why the install is considered incomplete, or `None` when it is complete.
+/// Used both by `install()` (to fail loudly) and by the overview (to explain
+/// a "not installed" label instead of leaving the user guessing).
+pub fn installation_problem(paths: &Paths) -> Option<String> {
+    if host::fs::stat(&paths.jboss_modules).is_err() {
+        return Some("jboss-modules.jar".into());
+    }
+    if host::fs::stat(&paths.configuration).is_err() {
+        return Some("standalone/configuration".into());
+    }
+    None
 }
 
 /// Whether the ZIP is cached in the plugin's data directory.
-fn zip_cached(paths: &Paths) -> bool {
+pub fn zip_cached(paths: &Paths) -> bool {
     host::fs::stat(&paths.zip).is_ok_and(|stat| stat.size > 0)
 }
 
-/// Downloads (unless cached) and extracts the configured version. Both steps
-/// run behind a cancellable IDE task so a 250 MB download is not cut off by the
-/// normal 5 s call deadline.
-pub fn install(root: &str, version: &str, paths: &Paths, task: &Task) -> Result<(), Error> {
-    if installed(paths) {
-        return Ok(());
+/// WildFly ZIPs already downloaded into the plugin's data directory, newest
+/// first. These are offered by "Install from local ZIP" so a 250 MB download
+/// never has to be repeated (across projects or after a failed extraction).
+pub fn cached_zips() -> Vec<String> {
+    let Ok(dir) = host::fs::plugin_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = host::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .into_iter()
+        .map(|e| e.name)
+        .filter(|name| name.starts_with("wildfly-") && name.ends_with(".zip"))
+        .map(|name| config::join(&dir, &name))
+        .collect();
+    out.sort_by(|a, b| natural_cmp(b, a));
+    out
+}
+
+/// `…/wildfly-42.0.0.Final.zip` -> `42.0.0.Final`. The extracted ZIP has a
+/// `wildfly-<version>/` root, so the project's version must match it.
+pub fn version_from_zip(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next()?;
+    let stem = name.strip_suffix(".zip").unwrap_or(name);
+    let version = stem.strip_prefix("wildfly-").unwrap_or(stem);
+    let valid = version.chars().next()?.is_ascii_digit()
+        && version.contains('.')
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    valid.then(|| version.to_owned())
+}
+
+/// Where `install` gets its ZIP, without downloading when possible:
+/// a ZIP chosen for this project, then the `localZip` setting, then the cache.
+fn zip_source(root: &str, paths: &Paths) -> Option<String> {
+    if let Some(path) = config::load(root)
+        .local_zip
+        .filter(|p| !p.trim().is_empty())
+    {
+        return Some(path);
     }
-    let url = download_url(version);
-    if !zip_cached(paths) {
-        task.report(
-            0,
-            Some(2),
-            Some(&i18n::tf(
-                "Downloading WildFly {version}",
-                &[("version", version)],
-            )),
-        );
-        // --remove-on-error keeps a truncated download from being mistaken for
-        // a cached ZIP on the next attempt.
-        let out = host::run_command(
-            &Command::new("curl").args([
-                "-fL",
-                "--retry",
-                "2",
-                "--remove-on-error",
-                "-o",
-                &paths.zip,
-                &url,
-            ]),
-            None,
-            None,
-        )?;
-        check(out, "curl")?;
+    if let Some(path) = host::setting_string("localZip").filter(|p| !p.trim().is_empty()) {
+        return Some(path);
     }
+    zip_cached(paths).then(|| paths.zip.clone())
+}
+
+/// Shared extraction step for downloads and local ZIPs.
+fn extract(root: &str, version: &str, zip: &str, paths: &Paths, task: &Task) -> Result<(), Error> {
     if task.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -237,40 +270,94 @@ pub fn install(root: &str, version: &str, paths: &Paths, task: &Task) -> Result<
             &[("version", version)],
         )),
     );
+    // `unzip -d` creates only the leaf directory: `paths.project_dir`'s parent
+    // (the plugin data dir) must exist. It does, by construction.
     let out = host::run_command(
-        &Command::new("unzip").args(["-q", "-o", &paths.zip, "-d", &paths.project_dir]),
+        &Command::new("unzip").args(["-q", "-o", zip, "-d", &paths.project_dir]),
         None,
         None,
     )?;
     check(out, "unzip")?;
-    // Hibernate's queries.log is appender-driven: patch this project's
-    // standalone.xml so SQL and the bind values go to their own log, and
-    // create the file so the live viewer has a target right away.
-    let _ = enable_queries_log(paths);
-    let _ = host::fs::write_file(&paths.queries_log, "");
-    if !installed(paths) {
-        // `unzip` already succeeded; a missing marker is worth a warning but
-        // not a failed install (some distributions omit the shell scripts).
-        host::log(
-            openidea_plugin::LogLevel::Warn,
-            &i18n::tf(
-                "WildFly {version}: bin/standalone.sh not found in {path}",
-                &[("version", version), ("path", &paths.home)],
-            ),
-        );
+    // A successful unzip is not enough: the expected layout must exist too.
+    // Reporting success here was the old "installed but not installed" bug.
+    if let Some(missing) = installation_problem(paths) {
+        return Err(Error::Failed(i18n::tf(
+            "Extraction finished but {missing} is missing in {path}. The install is incomplete; run Install again.",
+            &[("missing", &missing), ("path", &paths.home)],
+        )));
     }
+    // Hibernate's queries.log is appender-driven: patch this project's
+    // standalone.xml so SQL and the bind values go to their own log. Both are
+    // best-effort (the WildFly ZIP has no standalone/log directory yet; the
+    // server creates it on first boot).
+    let _ = enable_queries_log(paths, &config::load(root).config);
+    let _ = host::fs::write_file(&paths.queries_log, "");
     let mut state = config::load(root);
     state.status = config::Status::Stopped;
     config::save(root, &state)?;
     Ok(())
 }
 
+/// Downloads (unless a local/cached ZIP is available) and extracts the
+/// configured version. Both steps run behind a cancellable IDE task so a
+/// 250 MB download is not cut off by the normal 5 s call deadline.
+pub fn install(root: &str, version: &str, paths: &Paths, task: &Task) -> Result<(), Error> {
+    if installed(paths) {
+        return Ok(());
+    }
+    let zip = match zip_source(root, paths) {
+        Some(zip) => zip,
+        None => {
+            task.report(
+                0,
+                Some(2),
+                Some(&i18n::tf(
+                    "Downloading WildFly {version}",
+                    &[("version", version)],
+                )),
+            );
+            // --remove-on-error keeps a truncated download from being mistaken
+            // for a cached ZIP on the next attempt.
+            let out = host::run_command(
+                &Command::new("curl").args([
+                    "-fL",
+                    "--retry",
+                    "2",
+                    "--remove-on-error",
+                    "-o",
+                    &paths.zip,
+                    &download_url(version),
+                ]),
+                None,
+                None,
+            )?;
+            check(out, "curl")?;
+            paths.zip.clone()
+        }
+    };
+    extract(root, version, &zip, paths, task)
+}
+
+/// Installs from a ZIP already on this machine: **never downloads** and always
+/// re-extracts, so a different local build can replace the current one. The
+/// `unzip` process reads the file itself, so no `fs.read` grant is needed for
+/// paths outside the plugin directory.
+pub fn install_local(
+    root: &str,
+    version: &str,
+    zip: &str,
+    paths: &Paths,
+    task: &Task,
+) -> Result<(), Error> {
+    extract(root, version, zip, paths, task)
+}
+
 /// Adds a `queries.log` handler and the Hibernate SQL/bind loggers to the
 /// project's `standalone.xml`. Without it WildFly writes no `queries.log` at
 /// all; the plugin falls back to `server.log`, but this makes the dedicated
 /// log work out of the box. Idempotent.
-pub fn enable_queries_log(paths: &Paths) -> Result<(), Error> {
-    let config_path = config::join(&paths.configuration, "standalone.xml");
+pub fn enable_queries_log(paths: &Paths, server: &config::Config) -> Result<(), Error> {
+    let config_path = config::server_config_path(paths, server);
     let xml = host::fs::read_file(&config_path)?;
     if xml.contains("name=\"OPENIDEA_QUERIES\"") {
         return Ok(());
@@ -323,6 +410,11 @@ fn check(out: openidea_plugin::ProcessOutput, program: &str) -> Result<(), Error
     } else {
         out.stderr.trim()
     };
+    if program == "unzip" && detail.contains("cannot create extraction directory") {
+        return Err(Error::Failed(i18n::t(
+            "unzip could not create the extraction directory. Its parent must exist; check the plugin data directory permissions.",
+        )));
+    }
     Err(Error::Failed(i18n::tf(
         "{program} failed (status {status:?}): {detail}",
         &[
@@ -370,8 +462,9 @@ mod tests {
     #[test]
     fn queries_log_handler_is_inserted_once() {
         let host = openidea_plugin::mock::MockHost::install();
-        let paths = config::paths("/proj", &config::Config::for_root("/proj")).unwrap();
-        let path = config::join(&paths.configuration, "standalone.xml");
+        let server = config::Config::for_root("/proj");
+        let paths = config::paths("/proj", &server).unwrap();
+        let path = config::server_config_path(&paths, &server);
         let xml = concat!(
             "<server><profile><subsystem xmlns=\"urn:jboss:domain:logging:8.0\">",
             "<console-handler name=\"CONSOLE\"/>",
@@ -379,12 +472,12 @@ mod tests {
             "</subsystem></profile></server>"
         );
         host.add_external_file(&path, xml);
-        enable_queries_log(&paths).unwrap();
+        enable_queries_log(&paths, &server).unwrap();
         let patched = host::fs::read_file(&path).unwrap();
         assert!(patched.contains("path=\"queries.log\""));
         assert!(patched.contains("category=\"org.hibernate.SQL\""));
         assert!(patched.contains("category=\"org.hibernate.orm.jdbc.bind\""));
-        enable_queries_log(&paths).unwrap();
+        enable_queries_log(&paths, &server).unwrap();
         let twice = host::fs::read_file(&path).unwrap();
         assert_eq!(
             twice
@@ -393,6 +486,20 @@ mod tests {
             1
         );
         assert_eq!(twice, patched);
+    }
+
+    #[test]
+    fn version_of_a_local_zip_is_derived_from_its_name() {
+        assert_eq!(
+            version_from_zip("/opt/wildfly-42.0.0.Final.zip"),
+            Some("42.0.0.Final".into())
+        );
+        assert_eq!(
+            version_from_zip(r"C:\Downloads\wildfly-37.0.1.Final.zip"),
+            Some("37.0.1.Final".into())
+        );
+        assert_eq!(version_from_zip("/opt/server.zip"), None);
+        assert_eq!(version_from_zip("/opt/wildfly-preview.zip"), None);
     }
 
     #[test]

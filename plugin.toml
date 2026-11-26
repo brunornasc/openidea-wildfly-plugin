@@ -24,7 +24,8 @@ activation = [
 ]
 
 [capabilities]
-# project.read  — project root, find artifacts (war/ear)
+# project.read  — project root, find artifacts (war/ear), read .idea/.run XML
+# project.write — optional: export a shared .run/WildFly.run.xml run config
 # storage       — per-project configuration and server status
 # events        — run/terminal completion, log file changes, periodic refresh
 # process:*     — java starts the server, curl/unzip install a distribution
@@ -40,6 +41,7 @@ optional = [
   "net:api.github.com", # live list of WildFly releases (built-in catalogue otherwise)
   "process:tail",       # native `tail -f` log tabs
   "clipboard",          # copy bound/native queries
+  "project.write",      # export the IntelliJ .run configuration (only .run/WildFly.run.xml)
 ]
 
 [[contributes.views]]
@@ -110,6 +112,11 @@ title = "WildFly: Download and install version"
 category = "WildFly"
 
 [[contributes.commands]]
+id = "install-local"
+title = "WildFly: Install from local ZIP (no download)"
+category = "WildFly"
+
+[[contributes.commands]]
 id = "configure"
 title = "WildFly: Configure startup"
 category = "WildFly"
@@ -165,6 +172,21 @@ title = "WildFly: Import IntelliJ settings (.idea)"
 category = "WildFly"
 
 [[contributes.commands]]
+id = "export-idea"
+title = "WildFly: Export IntelliJ settings (.run)"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "choose-server-config"
+title = "WildFly: Choose server profile (standalone*.xml)"
+category = "WildFly"
+
+[[contributes.commands]]
+id = "open-server-config"
+title = "WildFly: Open server profile in editor"
+category = "WildFly"
+
+[[contributes.commands]]
 id = "refresh"
 title = "WildFly: Refresh"
 category = "WildFly"
@@ -183,7 +205,31 @@ command = "debug"
 
 [[contributes.menus]]
 menu = "tools"
+command = "install-local"
+
+[[contributes.menus]]
+menu = "tools"
+command = "deploy"
+
+[[contributes.menus]]
+menu = "tools"
+command = "logs"
+
+[[contributes.menus]]
+menu = "tools"
+command = "errors"
+
+[[contributes.menus]]
+menu = "tools"
 command = "import-idea"
+
+[[contributes.menus]]
+menu = "tools"
+command = "export-idea"
+
+[[contributes.menus]]
+menu = "tools"
+command = "choose-server-config"
 
 [[contributes.statusBar]]
 id = "wildfly"

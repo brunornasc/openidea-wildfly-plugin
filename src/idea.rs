@@ -30,6 +30,9 @@ pub struct Import {
     pub config: Config,
     /// Artifact to deploy, when IDEA declared one.
     pub artifact: Option<String>,
+    /// Every artifact name found in the run configuration and in
+    /// `.idea/artifacts/*.xml`; kept as deploy candidates.
+    pub artifacts: Vec<String>,
     /// Human-readable list of what was recognised (shown before applying).
     pub found: Vec<String>,
     /// Things that were noticed but deliberately not imported.
@@ -69,6 +72,8 @@ struct El {
     name: String,
     attrs: Vec<(String, String)>,
     children: Vec<El>,
+    /// Text content (`<output-path>` in `.idea/artifacts/*.xml`).
+    text: String,
 }
 
 impl El {
@@ -118,7 +123,7 @@ fn parse(xml: &str) -> El {
                 stack.push(El {
                     name,
                     attrs: attributes(&tag),
-                    children: Vec::new(),
+                    ..El::default()
                 });
             }
             Event::Empty(tag) => {
@@ -126,10 +131,23 @@ fn parse(xml: &str) -> El {
                 let el = El {
                     name,
                     attrs: attributes(&tag),
-                    children: Vec::new(),
+                    ..El::default()
                 };
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(el);
+                }
+            }
+            Event::Text(tag) => {
+                if let Some(el) = stack.last_mut() {
+                    let text = quick_xml::escape::unescape(tag.as_ref())
+                        .map(|v| v.into_owned())
+                        .unwrap_or_else(|_| tag.as_ref().to_owned());
+                    el.text.push_str(&text);
+                }
+            }
+            Event::CData(tag) => {
+                if let Some(el) = stack.last_mut() {
+                    el.text.push_str(tag.as_ref());
                 }
             }
             Event::End(_) => {
@@ -390,11 +408,34 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
         config.java_opts = java_opts.join(" ");
     }
 
-    // Program parameters (e.g. `-c standalone-full.xml`, `-b 0.0.0.0`).
+    // Program parameters: `-c standalone-full.xml` selects the server profile,
+    // everything else stays as server arguments.
     if let Some(program) = r.options.get("PROGRAM_PARAMETERS") {
         let args = config::shell_words(program);
-        if !args.is_empty() {
-            config.server_args = args.join(" ");
+        let mut rest: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let token = &args[i];
+            if token == "-c" && i + 1 < args.len() {
+                config.server_config = args[i + 1].clone();
+                i += 2;
+                continue;
+            }
+            if let Some(name) = token.strip_prefix("--server-config=") {
+                config.server_config = name.to_owned();
+            } else {
+                rest.push(token.clone());
+            }
+            i += 1;
+        }
+        if config.server_config != config::DEFAULT_SERVER_CONFIG {
+            found.push(i18n::tf(
+                "server profile {profile}",
+                &[("profile", &config.server_config)],
+            ));
+        }
+        if !rest.is_empty() {
+            config.server_args = rest.join(" ");
             found.push(i18n::tf(
                 "server arguments: {args}",
                 &[("args", &config.server_args)],
@@ -426,7 +467,12 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
         ));
     }
 
-    let artifact = r.artifacts.iter().find_map(|a| artifact_name(a));
+    let artifacts: Vec<String> = r
+        .artifacts
+        .iter()
+        .filter_map(|a| artifact_name(a))
+        .collect();
+    let artifact = artifacts.first().cloned();
     if let Some(artifact) = &artifact {
         found.push(i18n::tf("artifact {artifact}", &[("artifact", artifact)]));
     }
@@ -461,6 +507,7 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
         name: r.name,
         config,
         artifact,
+        artifacts,
         found,
         warnings,
     }
@@ -469,6 +516,23 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
 // --------------------------------------------------------------------------- discovery
 
 const GLOBS: [&str; 2] = [".run/*.run.xml", ".idea/runConfigurations/*.xml"];
+const ARTIFACT_GLOB: &str = ".idea/artifacts/*.xml";
+
+/// IDEA's `$PROJECT_DIR$` / `$MODULE_DIR$` placeholders are the project root
+/// here; other path variables are left alone (they cannot be resolved safely).
+fn idea_path(value: &str, root: &str) -> String {
+    let mut out = value.trim().to_owned();
+    for variable in [
+        "$PROJECT_DIR$",
+        "$MODULE_DIR$",
+        "$MODULE_WORKING_DIR$",
+        "$ContentRoot$",
+        "$ProjectFileDir$",
+    ] {
+        out = out.replace(variable, root);
+    }
+    out
+}
 
 /// Files IDEA may keep run configurations in, in OpenIDEA's own precedence
 /// order; only those that exist are returned.
@@ -487,6 +551,41 @@ fn sources(project: &Project) -> Vec<String> {
     out
 }
 
+/// Artifact names from `.idea/artifacts/*.xml`. IDEA stores both the artifact
+/// declaration (`<artifact name="app:war">`) and, for archive artifacts, an
+/// `<output-path>` ending in `.war`/`.ear`.
+pub fn artifact_candidates(project: &Project, root: &str) -> Vec<String> {
+    let Ok(files) = project.find_files(ARTIFACT_GLOB, 100) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for file in files {
+        let Ok(text) = project.read_file(&file) else {
+            continue;
+        };
+        let doc = parse(&text);
+        let mut elements = Vec::new();
+        doc.descendants(&mut elements);
+        for el in elements {
+            if el.name == "artifact" {
+                if let Some(name) = el.attr("name").and_then(artifact_name) {
+                    out.push(name);
+                }
+            } else if el.name == "output-path" {
+                let path = idea_path(&el.text, root);
+                let name = path.rsplit(['/', '\\']).next().unwrap_or("").trim();
+                if (name.ends_with(".war") || name.ends_with(".ear")) && !name.contains('$') {
+                    out.push(name.to_owned());
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(50);
+    out
+}
+
 /// Whether the project has anything that looks like IntelliJ configuration.
 pub fn detect(project: &Project) -> bool {
     !sources(project).is_empty()
@@ -494,6 +593,7 @@ pub fn detect(project: &Project) -> bool {
 
 /// All WildFly/JBoss run configurations found in `.idea` / `.run`.
 pub fn scan(project: &Project, root: &str) -> Result<Vec<Import>, Error> {
+    let extra = artifact_candidates(project, root);
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for source in sources(project) {
@@ -511,7 +611,26 @@ pub fn scan(project: &Project, root: &str) -> Result<Vec<Import>, Error> {
         let mut found_configs = Vec::new();
         configurations(&doc, &mut found_configs);
         for configuration in found_configs {
-            let import = map(root, &label, configuration);
+            let mut import = map(root, &label, configuration);
+            for name in &extra {
+                if !import.artifacts.contains(name) {
+                    import.artifacts.push(name.clone());
+                }
+            }
+            if import.artifact.is_none() {
+                import.artifact = import.artifacts.first().cloned();
+                if let Some(artifact) = &import.artifact {
+                    import
+                        .found
+                        .push(i18n::tf("artifact {artifact}", &[("artifact", artifact)]));
+                }
+            }
+            if extra.len() > 1 {
+                import.found.push(i18n::tf(
+                    "{count} artifacts in .idea/artifacts",
+                    &[("count", &extra.len().to_string())],
+                ));
+            }
             if seen.insert(import.name.clone()) {
                 out.push(import);
             }
@@ -525,8 +644,89 @@ pub fn apply(root: &str, import: &Import) -> Result<(), Error> {
     let mut state = config::load(root);
     state.config = import.config.clone();
     state.artifact = import.artifact.clone();
+    state.artifact_candidates = import.artifacts.clone();
     state.idea_imported = true;
     config::save(root, &state)
+}
+
+// --------------------------------------------------------------------------- export
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// The shared `.run` file IntelliJ (and OpenIDEA's own importer) reads.
+pub const EXPORT_PATH: &str = ".run/WildFly.run.xml";
+
+/// Writes the plugin's per-project settings back as an IntelliJ
+/// `JBossConfiguration`. The XML uses exactly the `option` names `map()`
+/// understands, so importing it again round-trips.
+pub fn export(project: &Project, root: &str, state: &config::State) -> Result<String, Error> {
+    let paths = config::paths(root, &state.config)?;
+    let c = &state.config;
+    let mut vm = vec![
+        format!("-Xms{}", c.xms.trim()),
+        format!("-Xmx{}", c.xmx.trim()),
+        format!("-Djboss.socket.binding.port-offset={}", c.port_offset),
+        format!(
+            "-Djboss.http.port={}",
+            c.http_port.saturating_sub(c.port_offset)
+        ),
+        format!(
+            "-Djboss.management.http.port={}",
+            c.management_port.saturating_sub(c.port_offset)
+        ),
+    ];
+    if let Some(gc) = c.gc_flag() {
+        vm.push(gc.to_owned());
+    }
+    if !c.java_opts.trim().is_empty() {
+        vm.push(c.java_opts.trim().to_owned());
+    }
+    let mut program = vec!["-c".to_owned(), c.server_config.clone()];
+    program.extend(config::shell_words(&c.server_args));
+    let artifact = state
+        .artifact
+        .clone()
+        .or_else(|| state.artifact_candidates.first().cloned());
+    let deployment = artifact
+        .map(|name| {
+            format!(
+                "    <deployment><artifact name=\"{}\" /></deployment>\n",
+                xml_escape(&name)
+            )
+        })
+        .unwrap_or_default();
+    let xml = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!-- Generated by the OpenIDEA WildFly plugin. Edit in IntelliJ or re-export. -->\n",
+            "<component name=\"ProjectRunConfigurationManager\">\n",
+            "  <configuration default=\"false\" name=\"{}\" type=\"JBossConfiguration\" factoryName=\"JBoss Server\">\n",
+            "    <option name=\"JBOSS_HOME\" value=\"{}\" />\n",
+            "    <option name=\"VM_PARAMETERS\" value=\"{}\" />\n",
+            "    <option name=\"PROGRAM_PARAMETERS\" value=\"{}\" />\n",
+            "    <option name=\"PORT\" value=\"{}\" />\n",
+            "    <option name=\"PORT_OFFSET\" value=\"{}\" />\n",
+            "{}",
+            "    <method v=\"2\" />\n",
+            "  </configuration>\n",
+            "</component>\n"
+        ),
+        xml_escape(&format!("WildFly {} (OpenIDEA)", c.version)),
+        xml_escape(&paths.home),
+        xml_escape(&vm.join(" ")),
+        xml_escape(&program.join(" ")),
+        c.debug_port,
+        c.port_offset,
+        deployment,
+    );
+    project.write_file(EXPORT_PATH, &xml)?;
+    Ok(EXPORT_PATH.to_owned())
 }
 
 #[cfg(test)]
@@ -565,7 +765,8 @@ mod tests {
         assert_eq!(import.config.http_port, 8180);
         assert_eq!(import.config.management_port, 10090);
         assert_eq!(import.config.debug_port, 8987);
-        assert_eq!(import.config.server_args, "-c standalone-full.xml");
+        assert_eq!(import.config.server_config, "standalone-full.xml");
+        assert_eq!(import.config.server_args, "");
         assert_eq!(import.config.java_opts, "-Dmy.flag=1");
         assert_eq!(import.artifact.as_deref(), Some("app.war"));
         assert!(!import.warnings.is_empty());
@@ -625,5 +826,97 @@ mod tests {
         let mut configs = Vec::new();
         configurations(&doc, &mut configs);
         assert!(configs.is_empty());
+    }
+
+    const ARTIFACT_XML: &str = r##"<component name="ArtifactManager">
+  <artifact type="war" name="app:war">
+    <output-path>$PROJECT_DIR$/out/artifacts/app.war</output-path>
+    <root id="root"><element id="module-output" name="app" /></root>
+  </artifact>
+  <artifact type="exploded-war" name="web:war exploded">
+    <output-path>$PROJECT_DIR$/out/artifacts/web_war_exploded</output-path>
+  </artifact>
+  <artifact type="ear" name="service:ear">
+    <output-path>$PROJECT_DIR$/out/artifacts/service.ear</output-path>
+  </artifact>
+</component>"##;
+
+    fn mock_project() -> (
+        openidea_plugin::mock::MockHost,
+        openidea_plugin::host::Project,
+    ) {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+        ]);
+        host.set_project_root(Some("/proj"));
+        let project = host.invocation().project().unwrap();
+        (host, project)
+    }
+
+    #[test]
+    fn idea_artifacts_xml_yields_deploy_candidates() {
+        let (_host, project) = mock_project();
+        project
+            .write_file(".idea/artifacts/app.xml", ARTIFACT_XML)
+            .unwrap();
+        assert_eq!(
+            artifact_candidates(&project, "/proj"),
+            ["app.war", "service.ear", "web.war"]
+        );
+    }
+
+    #[test]
+    fn scan_attaches_artifacts_xml_names_to_the_import() {
+        let (_host, project) = mock_project();
+        project
+            .write_file(".idea/artifacts/app.xml", ARTIFACT_XML)
+            .unwrap();
+        project
+            .write_file(
+                ".run/WildFly.run.xml",
+                r##"<component name="ProjectRunConfigurationManager"><configuration default="false" name="WF" type="JBossConfiguration"><option name="VM_PARAMETERS" value="-Xmx512m"/></configuration></component>"##,
+            )
+            .unwrap();
+        let imports = scan(&project, "/proj").unwrap();
+        assert_eq!(imports.len(), 1);
+        assert!(imports[0].artifacts.contains(&"app.war".to_owned()));
+        assert!(imports[0].artifacts.contains(&"service.ear".to_owned()));
+        assert_eq!(imports[0].artifact.as_deref(), Some("app.war"));
+    }
+
+    #[test]
+    fn exporting_round_trips_through_the_importer() {
+        let (_host, project) = mock_project();
+        let mut state = config::load("/proj");
+        state.config.version = "37.0.1.Final".into();
+        state.config.xmx = "2048m".into();
+        state.config.server_config = "standalone-full.xml".into();
+        state.config.server_args = "-b 127.0.0.1".into();
+        state.artifact = Some("app.war".into());
+        state.artifact_candidates = vec!["app.war".into(), "web.war".into()];
+        let path = export(&project, "/proj", &state).unwrap();
+        assert_eq!(path, EXPORT_PATH);
+        let text = project.read_file(&path).unwrap();
+        assert!(text.contains("JBossConfiguration"));
+        assert!(text.contains("standalone-full.xml"));
+        assert!(text.contains("2048m"));
+        // The generated file must be readable by our own importer.
+        let doc = parse(&text);
+        let mut configs = Vec::new();
+        configurations(&doc, &mut configs);
+        assert_eq!(configs.len(), 1);
+        let back = map("/proj", &path, configs[0]);
+        assert_eq!(back.config.xmx, "2048m");
+        assert_eq!(back.config.version, "37.0.1.Final");
+        assert_eq!(back.config.server_config, "standalone-full.xml");
+        assert_eq!(back.config.server_args, "-b 127.0.0.1");
+        assert_eq!(back.artifact.as_deref(), Some("app.war"));
+    }
+
+    #[test]
+    fn exported_xml_escapes_special_characters() {
+        assert_eq!(xml_escape("a&b\"<c>"), "a&amp;b&quot;&lt;c&gt;");
     }
 }

@@ -122,8 +122,7 @@ pub fn bind_line(clean: &str) -> Option<BindValue> {
     if !lower.contains("binding parameter") && !lower.contains("bind value") {
         return None;
     }
-    let (index, name) = parse_index(clean);
-    let type_hint = parse_type(clean);
+    let (index, name, type_hint) = bind_header(clean);
     let value = parse_value(clean);
     Some(BindValue {
         index,
@@ -139,47 +138,54 @@ fn bracketed(text: &str, from: usize) -> Option<(String, usize)> {
     Some((text[start..end].to_owned(), end + 1))
 }
 
-fn parse_index(clean: &str) -> (usize, Option<String>) {
-    // Hibernate 5: binding parameter [1] as ...
+/// Reads the parameter index/name and its type from a bind line.
+///
+/// - Hibernate 5: `binding parameter [1] as [VARCHAR] - [bruno]`
+/// - Hibernate 6 positional: `binding parameter (1: VARCHAR) <- [bruno]`
+/// - Hibernate 6 named: `binding parameter (:name: VARCHAR) <- [bruno]`
+fn bind_header(clean: &str) -> (usize, Option<String>, String) {
+    // Hibernate 6 first: the `(...)` form also carries named parameters,
+    // which the old `[...]` probe could not see at all.
+    if let Some(pos) = clean.find('(') {
+        if let Some(end) = clean[pos + 1..].find(')') {
+            let inside = &clean[pos + 1..pos + 1 + end];
+            let parts: Vec<&str> = inside.split(':').map(str::trim).collect();
+            let first = parts.first().copied().unwrap_or("");
+            if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+                let hint = parts.get(1).copied().unwrap_or("").to_owned();
+                return (first.parse().unwrap_or(0), None, hint);
+            }
+            // `(:name: TYPE)` splits into ["", "name", "TYPE"].
+            let name = if first.is_empty() {
+                parts.get(1).copied().unwrap_or("")
+            } else {
+                first.trim_start_matches(':')
+            };
+            if !name.is_empty() {
+                let hint = if first.is_empty() {
+                    parts.get(2).copied().unwrap_or("")
+                } else {
+                    parts.get(1).copied().unwrap_or("")
+                };
+                return (0, Some(name.to_owned()), hint.to_owned());
+            }
+        }
+    }
+    // Hibernate 5: `[N] as [TYPE]`.
     if let Some(pos) = clean.find('[') {
         let digits: String = clean[pos + 1..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
         if !digits.is_empty() {
-            return (digits.parse().unwrap_or(0), None);
+            let hint = clean
+                .find(" as [")
+                .and_then(|p| bracketed(clean, p + 4).map(|(v, _)| v))
+                .unwrap_or_default();
+            return (digits.parse().unwrap_or(0), None, hint);
         }
     }
-    // Hibernate 6: binding parameter (1: VARCHAR) ... or (:name: VARCHAR) ...
-    if let Some(pos) = clean.find('(') {
-        let inside = &clean[pos + 1..];
-        let token = inside.split([':', ')', ',']).next().unwrap_or("").trim();
-        if token.chars().all(|c| c.is_ascii_digit()) && !token.is_empty() {
-            return (token.parse().unwrap_or(0), None);
-        }
-        let name = token.trim_start_matches(':').trim();
-        if !name.is_empty() {
-            return (0, Some(name.to_owned()));
-        }
-    }
-    (0, None)
-}
-
-fn parse_type(clean: &str) -> String {
-    if let Some(pos) = clean.find(" as [") {
-        if let Some((value, _)) = bracketed(clean, pos + 4) {
-            return value;
-        }
-    }
-    if let Some(pos) = clean.find('(') {
-        if let Some(end) = clean[pos + 1..].find(')') {
-            let inside = &clean[pos + 1..pos + 1 + end];
-            if let Some((_, tail)) = inside.split_once(':') {
-                return tail.split(',').next().unwrap_or("").trim().to_owned();
-            }
-        }
-    }
-    String::new()
+    (0, None, String::new())
 }
 
 fn parse_value(clean: &str) -> String {
@@ -518,6 +524,18 @@ binding parameter [2] as [INTEGER] - [null]
 2026-11-25 10:15:31,001 DEBUG [org.hibernate.SQL] (default task-1) select u1_0.id,u1_0.name from users u1_0 where u1_0.name=?
 2026-11-25 10:15:31,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (1: VARCHAR) <- [bruno]
 ";
+
+    #[test]
+    fn hibernate_6_named_binds_are_parsed() {
+        let bind = bind_line("binding parameter (:name: VARCHAR) <- [bruno]").unwrap();
+        assert_eq!(bind.name.as_deref(), Some("name"));
+        assert_eq!(bind.type_hint, "VARCHAR");
+        assert_eq!(bind.value, "bruno");
+        let positional = bind_line("binding parameter (2: BOOLEAN) <- [true]").unwrap();
+        assert_eq!(positional.index, 2);
+        assert_eq!(positional.type_hint, "BOOLEAN");
+        assert_eq!(positional.name, None);
+    }
 
     #[test]
     fn captures_queries_and_binds_both_hibernate_formats() {

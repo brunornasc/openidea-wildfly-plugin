@@ -48,6 +48,10 @@ pub struct WildFly {
     catalog: Vec<String>,
     /// Active log filter per project (several windows can be open at once).
     filters: BTreeMap<String, logs::Filter>,
+    /// The overview tab is showing the configuration form inline. `reveal_view`
+    /// does not reliably switch grouped tabs, so the Configure button has a
+    /// guaranteed local effect as well.
+    show_config: bool,
 }
 
 fn filter_for(plugin: &WildFly, root: &str) -> logs::Filter {
@@ -100,6 +104,82 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_owned()
 }
 
+/// `None` = still booting, `Some(None)` = clean boot,
+/// `Some(Some(warning))` = `WFLYSRV0026`, started with errors.
+fn boot_outcome(text: &str) -> Option<Option<String>> {
+    if text.contains("WFLYSRV0025") {
+        return Some(None);
+    }
+    if !text.contains("WFLYSRV0026") {
+        return None;
+    }
+    let count = failed_services(text).unwrap_or(0);
+    let mut warning = i18n::tf(
+        "WildFly started WITH ERRORS ({count} service(s) failed), but it IS running. Check the Errors tab.",
+        &[("count", &count.to_string())],
+    );
+    if text.contains("No marshaller registered for Protobuf type") {
+        warning.push(' ');
+        warning.push_str(&i18n::t(
+            "Infinispan/Protostream cache containers (web/ejb) failed — a WildFly/JDK issue, not the plugin; a local WAR still deploys. Try another WildFly release or align JAVA_HOME with the JDK on PATH.",
+        ));
+    }
+    Some(Some(warning))
+}
+
+/// Parses `Started 391 of 605 services (2 services failed …)` -> `2`.
+fn failed_services(text: &str) -> Option<u32> {
+    let marker = "services (";
+    let at = text.rfind(marker)? + marker.len();
+    let digits: String = text[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Applies one form field to the project's configuration. Shared by the
+/// standalone Configuration view and the form embedded in the overview tab.
+fn apply_config_field(root: &str, key: &str, value: &str) -> Result<(), Error> {
+    let mut state = config::load(root);
+    let old = state.config.clone();
+    match key {
+        "version" => state.config.version = value.to_owned(),
+        "httpPort" => state.config.http_port = value.parse().unwrap_or(old.http_port),
+        "managementPort" => {
+            state.config.management_port = value.parse().unwrap_or(old.management_port)
+        }
+        "debugPort" => state.config.debug_port = value.parse().unwrap_or(old.debug_port),
+        "portOffset" => {
+            state.config.port_offset = value.parse().unwrap_or(old.port_offset);
+            state.config.rebase_ports(&old);
+        }
+        "bindAddress" => state.config.bind_address = value.to_owned(),
+        "xms" => state.config.xms = value.to_owned(),
+        "xmx" => state.config.xmx = value.to_owned(),
+        "gc" => state.config.gc = value.to_owned(),
+        "javaOpts" => state.config.java_opts = value.to_owned(),
+        "serverArgs" => state.config.server_args = value.to_owned(),
+        "serverConfig" => state.config.server_config = value.to_owned(),
+        _ => return Ok(()),
+    }
+    config::save(root, &state)
+}
+
+fn reset_config(root: &str) -> Result<(), Error> {
+    let mut state = config::load(root);
+    state.config = config::Config::for_root(root);
+    state.config.version = config::default_version();
+    config::save(root, &state)
+}
+
+/// `2026-11-26 12:04:37,891` / `2026-11-26T12:04:37.123Z` -> `12:04:37`.
+fn short_time(timestamp: &str) -> String {
+    let tail = timestamp.split_whitespace().last().unwrap_or(timestamp);
+    let tail = tail.rsplit('T').next().unwrap_or(tail);
+    tail.split([',', '.']).next().unwrap_or(tail).to_owned()
+}
+
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -140,11 +220,39 @@ impl WildFly {
     ) -> Result<String, Error> {
         let imports = idea::scan(project, root)?;
         if imports.is_empty() {
+            // `.idea/artifacts/*.xml` is still useful on its own: keep the
+            // artifact names as deploy candidates even without a run config.
+            let candidates = idea::artifact_candidates(project, root);
+            if !candidates.is_empty()
+                && host::confirm(
+                    &i18n::t("WildFly: IntelliJ artifacts"),
+                    &i18n::tf(
+                        "No run configuration found. Save {count} artifacts from .idea/artifacts as deploy candidates? {names}",
+                        &[
+                            ("count", &candidates.len().to_string()),
+                            ("names", &candidates.join(", ")),
+                        ],
+                    ),
+                )?
+            {
+                let mut state = config::load(root);
+                state.artifact_candidates = candidates.clone();
+                state.idea_imported = true;
+                config::save(root, &state)?;
+                refresh_all();
+                return Ok(i18n::tf(
+                    "Saved {count} artifact candidates: {names}",
+                    &[
+                        ("count", &candidates.len().to_string()),
+                        ("names", &candidates.join(", ")),
+                    ],
+                ));
+            }
             let message = i18n::t(
                 "No JBoss/WildFly configuration found in .idea/workspace.xml, .idea/runConfigurations or .run/*.run.xml.",
             );
             notify(NotificationLevel::Warning, "WildFly", &message);
-            return Ok(message.into());
+            return Ok(message);
         }
         let chosen = if imports.len() == 1 {
             0
@@ -185,6 +293,205 @@ impl WildFly {
         ))
     }
 
+    /// Installs from a ZIP already on the machine (cached download or a typed
+    /// path). Never downloads; remembers the choice for subsequent Installs.
+    fn install_local(&self, root: &str) -> Result<String, Error> {
+        let mut state = config::load(root);
+        let cached = versions::cached_zips();
+        let mut items: Vec<openidea_plugin::PickItem> = cached
+            .iter()
+            .map(|path| {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                openidea_plugin::PickItem::new(path, name)
+                    .description(&i18n::t("cached download in the plugin data directory"))
+            })
+            .collect();
+        items.push(
+            openidea_plugin::PickItem::new("__enter__", &i18n::t("Type another path…"))
+                .description(&i18n::t("absolute path to a WildFly .zip on this machine")),
+        );
+        if state.local_zip.is_some() {
+            items.push(
+                openidea_plugin::PickItem::new("__download__", &i18n::t("Go back to downloading"))
+                    .description(&i18n::t("forget the local ZIP and use the release URL")),
+            );
+        }
+        let chosen = host::pick(&i18n::t("WildFly: install from local ZIP"), &items)?
+            .ok_or(Error::Cancelled)?;
+        if chosen == "__download__" {
+            state.local_zip = None;
+            config::save(root, &state)?;
+            let paths = config::paths(root, &state.config)?;
+            let task = host::begin_task(
+                &i18n::tf(
+                    "WildFly: installing {version}",
+                    &[("version", &state.config.version)],
+                ),
+                true,
+            );
+            versions::install(root, &state.config.version, &paths, &task)?;
+            refresh_all();
+            return Ok(i18n::t(
+                "Local ZIP cleared; installed from the release URL.",
+            ));
+        }
+        let zip = if chosen == "__enter__" {
+            let default = cached.first().cloned().unwrap_or_default();
+            host::input(&i18n::t("Path to a WildFly ZIP"), Some(&default))?
+                .ok_or(Error::Cancelled)?
+                .trim()
+                .to_owned()
+        } else {
+            chosen
+        };
+        if zip.is_empty() {
+            return Err(Error::Invalid(i18n::t("No ZIP path given.")));
+        }
+        // The extracted root is `wildfly-<version>/`: keep the project version
+        // in sync so the markers are found at the right path.
+        let version = versions::version_from_zip(&zip).unwrap_or(state.config.version.clone());
+        state.config.version = version.clone();
+        state.local_zip = Some(zip.clone());
+        config::save(root, &state)?;
+        let paths = config::paths(root, &state.config)?;
+        let task = host::begin_task(
+            &i18n::tf(
+                "WildFly: installing {version} from local ZIP",
+                &[("version", &version)],
+            ),
+            true,
+        );
+        versions::install_local(root, &version, &zip, &paths, &task)?;
+        notify(
+            NotificationLevel::Info,
+            "WildFly",
+            &i18n::tf(
+                "WildFly {version} installed from {zip}",
+                &[("version", &version), ("zip", &zip)],
+            ),
+        );
+        refresh_all();
+        Ok(i18n::tf(
+            "Installed from {zip}; this ZIP is now reused by Install (no download).",
+            &[("zip", &zip)],
+        ))
+    }
+
+    /// Lets the user pick which `standalone*.xml` profile WildFly boots.
+    fn choose_server_config(&self, root: &str) -> Result<String, Error> {
+        let mut state = config::load(root);
+        let paths = config::paths(root, &state.config)?;
+        let names = config::available_server_configs(&paths, &state.config.server_config);
+        let items: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let current = *name == state.config.server_config;
+                let label = if current {
+                    i18n::tf("{name} (current)", &[("name", name)])
+                } else {
+                    name.clone()
+                };
+                let description = if current {
+                    i18n::t("in use")
+                } else {
+                    String::new()
+                };
+                openidea_plugin::PickItem::new(name, &label).description(&description)
+            })
+            .collect();
+        let chosen = host::pick(
+            &i18n::t("WildFly: server profile (standalone*.xml)"),
+            &items,
+        )?
+        .ok_or(Error::Cancelled)?;
+        state.config.server_config = chosen.clone();
+        config::save(root, &state)?;
+        refresh_all();
+        Ok(i18n::tf(
+            "Server profile: {name}. It will be used on the next Run/Debug.",
+            &[("name", &chosen)],
+        ))
+    }
+
+    /// Opens the selected profile in the editor so it can be modified. The
+    /// file lives in the plugin's private directory, so no extra grant is
+    /// needed and it is per-project (editing it cannot affect other projects).
+    fn open_server_config(&self, root: &str) -> Result<String, Error> {
+        let state = config::load(root);
+        let paths = config::paths(root, &state.config)?;
+        let path = config::server_config_path(&paths, &state.config);
+        if host::fs::stat(&path).is_err() {
+            return Err(Error::Failed(i18n::tf(
+                "{name} was not found. Install this project's WildFly version first.",
+                &[("name", &state.config.server_config)],
+            )));
+        }
+        host::open_editor(&path, None)?;
+        Ok(i18n::tf("Opened {path} for editing.", &[("path", &path)]))
+    }
+
+    /// Writes an IntelliJ shared run configuration back into `.run/`.
+    fn export_idea(
+        &self,
+        project: &openidea_plugin::host::Project,
+        root: &str,
+    ) -> Result<String, Error> {
+        let state = config::load(root);
+        if project.exists(idea::EXPORT_PATH).unwrap_or(false)
+            && !host::confirm(
+                &i18n::t("WildFly: export to IntelliJ"),
+                &i18n::tf(
+                    "{path} already exists. Overwrite it with this project's WildFly settings?",
+                    &[("path", idea::EXPORT_PATH)],
+                ),
+            )?
+        {
+            return Ok(i18n::t("Export canceled; nothing was changed."));
+        }
+        let path = match idea::export(project, root, &state) {
+            Ok(path) => path,
+            Err(Error::Denied(cap)) => {
+                return Err(Error::Failed(i18n::tf(
+                    "Grant the {cap} capability in Settings › Plugins to export to .run/.",
+                    &[("cap", cap.as_str())],
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        refresh_all();
+        notify(
+            NotificationLevel::Info,
+            "WildFly",
+            &i18n::tf(
+                "Exported IntelliJ run configuration to {path}.",
+                &[("path", &path)],
+            ),
+        );
+        Ok(i18n::tf("Exported to {path}.", &[("path", &path)]))
+    }
+
+    /// Runs a command triggered by a view event. The IDE does not show a view
+    /// command's return value or error, so failures must be notifications —
+    /// otherwise clicking a button/tree row looks like "nothing happened".
+    fn view_command(&mut self, id: &str, ctx: &Invocation, view: &str) {
+        match self.command(id, ctx, None) {
+            Ok(_) | Err(Error::Cancelled) => {}
+            // `deploy` already reports its own failures.
+            Err(error) if id == "deploy" => {
+                host::log(openidea_plugin::LogLevel::Warn, &error.to_string());
+            }
+            Err(error) => notify(NotificationLevel::Error, "WildFly", &error.to_string()),
+        }
+        // Do not refresh the current tab after a navigation command: that can
+        // pull focus back and undo the tab switch.
+        if !matches!(
+            id,
+            "configure" | "logs" | "errors" | "versions" | "overview"
+        ) {
+            host::refresh_view(view);
+        }
+    }
+
     fn catalog(&self) -> Vec<String> {
         if self.catalog.is_empty() {
             versions::CATALOG.iter().map(|v| (*v).to_owned()).collect()
@@ -194,9 +501,12 @@ impl WildFly {
     }
 
     fn status_text(&self, root: &str) -> String {
+        // Views render far more often than the 60 s scheduled tick: use them
+        // to notice the boot line as soon as it appears.
+        self.sync_boot_status(root);
         let state = config::load(root);
         let errors = self.error_lines(root).map(|l| l.len()).unwrap_or(0);
-        i18n::tf(
+        let mut text = i18n::tf(
             "WildFly {version} · {status} · HTTP {http} · management {mgmt} · JDWP {jdwp} · {errors} error(s) in server.log",
             &[
                 ("version", &state.config.version),
@@ -206,7 +516,11 @@ impl WildFly {
                 ("jdwp", &state.config.debug_port.to_string()),
                 ("errors", &errors.to_string()),
             ],
-        )
+        );
+        if let Some(warning) = &state.boot_warning {
+            text.push_str(&format!(" · {}", clip(warning, 160)));
+        }
+        text
     }
 
     fn server_lines(&self, root: &str) -> Result<Vec<logs::LogLine>, Error> {
@@ -317,11 +631,16 @@ impl WildFly {
         Ok(i18n::t(":shutdown command sent to WildFly."))
     }
 
-    fn deploy(&self, ctx: &Invocation, root: &str) -> Result<String, Error> {
-        let state = config::load(root);
-        let paths = config::paths(root, &state.config)?;
-        let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
-        let mut found = Vec::new();
+    /// Every built `.war`/`.ear` in the project. `find_files` uses the project
+    /// index (which often excludes generated folders such as `target/`), so
+    /// classic output paths are additionally probed on disk with `exists`.
+    fn artifact_paths(
+        &self,
+        project: &openidea_plugin::host::Project,
+        root: &str,
+        state: &config::State,
+    ) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
         for glob in [
             "**/target/*.war",
             "**/target/*.ear",
@@ -330,29 +649,107 @@ impl WildFly {
             "**/*.war",
             "**/*.ear",
         ] {
-            if let Ok(mut files) = project.find_files(glob, 20) {
-                found.append(&mut files);
+            if let Ok(files) = project.find_files(glob, 50) {
+                found.extend(files);
+            }
+        }
+        let name = root
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("app");
+        let mut probes: Vec<String> = vec![
+            format!("target/{name}.war"),
+            format!("target/{name}.ear"),
+            format!("build/libs/{name}.war"),
+            format!("build/libs/{name}.ear"),
+        ];
+        for candidate in &state.artifact_candidates {
+            probes.push(format!("target/{candidate}"));
+            probes.push(format!("build/libs/{candidate}"));
+            probes.push(format!("out/artifacts/{candidate}"));
+            if let Ok(files) = project.find_files(&format!("**/{candidate}"), 5) {
+                found.extend(files);
+            }
+        }
+        for rel in probes {
+            if project.exists(&rel).unwrap_or(false) {
+                found.push(config::join(root, &rel));
             }
         }
         found.sort();
         found.dedup();
-        found.truncate(20);
-        let chosen = if found.len() == 1 {
-            found.remove(0)
-        } else if found.is_empty() {
-            return Err(Error::Failed(i18n::t(
-                "No .war/.ear found in the project (build the application first).",
+        found.truncate(50);
+        found
+    }
+
+    /// Deploy always reports what happened: commands invoked from a view do not
+    /// surface their return value, so a notification is the only visible cue.
+    fn deploy(&self, ctx: &Invocation, root: &str) -> Result<String, Error> {
+        match self.deploy_inner(ctx, root) {
+            Ok(text) => {
+                notify(NotificationLevel::Info, "WildFly", &text);
+                Ok(text)
+            }
+            Err(error) => {
+                if !matches!(error, Error::Cancelled) {
+                    notify(NotificationLevel::Error, "WildFly", &error.to_string());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn deploy_inner(&self, ctx: &Invocation, root: &str) -> Result<String, Error> {
+        let state = config::load(root);
+        let paths = config::paths(root, &state.config)?;
+        let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
+        let found = self.artifact_paths(&project, root, &state);
+        if found.is_empty() {
+            let hint = if state.artifact_candidates.is_empty() {
+                String::new()
+            } else {
+                i18n::tf(
+                    " IntelliJ artifacts: {names}.",
+                    &[("names", &state.artifact_candidates.join(", "))],
+                )
+            };
+            return Err(Error::Failed(format!(
+                "{} {}",
+                i18n::t(
+                    "No .war/.ear found in the project. Build the application first (e.g. ./build.sh), then retry."
+                ),
+                hint
             )));
+        }
+        if host::fs::stat(&paths.deployments).is_err() {
+            return Err(Error::Failed(i18n::t(
+                "The WildFly deployment directory is missing. Install this project's WildFly version first (Install / Install local ZIP).",
+            )));
+        }
+        // Never silently pick an artifact: real projects have several wars and
+        // even an ear. With a single one, `autoDeploySingle` can skip the dialog.
+        let skip_single = host::setting_bool("autoDeploySingle").unwrap_or(false);
+        let chosen = if found.len() == 1 && skip_single {
+            found[0].clone()
         } else {
             let items: Vec<_> = found
                 .iter()
                 .map(|path| {
-                    openidea_plugin::PickItem::new(path, path.rsplit('/').next().unwrap_or(path))
+                    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                    let kind = if name.ends_with(".ear") { "EAR" } else { "WAR" };
+                    let label = i18n::tf("{name} ({kind})", &[("name", name), ("kind", kind)]);
+                    openidea_plugin::PickItem::new(path, &label).description(path)
                 })
                 .collect();
             host::pick(&i18n::t("WildFly: artifact to deploy"), &items)?.ok_or(Error::Cancelled)?
         };
-        let bytes = project.read_bytes(&chosen)?;
+        let bytes = project.read_bytes(&chosen).map_err(|e| {
+            Error::Failed(i18n::tf(
+                "Could not read {path}: {error}",
+                &[("path", &chosen), ("error", &e.to_string())],
+            ))
+        })?;
         let name = chosen
             .rsplit(['/', '\\'])
             .next()
@@ -553,31 +950,53 @@ impl WildFly {
                 &[("status", &format!("{status:?}"))],
             ))
         };
-        let state = config::set_status(&root, next);
+        let mut state = config::load(&root);
+        state.status = next;
+        state.boot_warning = None;
+        let _ = config::save(&root, &state);
         self.update_status_item(Some(&state));
         refresh_all();
     }
 
-    fn refresh_status(&mut self, ctx: &Invocation) {
-        let Ok(root) = root_of(ctx) else {
-            self.update_status_item(None);
+    /// Promotes `Starting` -> `Running` as soon as `server.log` reports a boot,
+    /// clean (`WFLYSRV0025`) or with errors (`WFLYSRV0026`). Idempotent and
+    /// side-effect-light: it never refreshes views (it is called from renders).
+    fn sync_boot_status(&self, root: &str) {
+        let state = config::load(root);
+        if state.status != config::Status::Starting {
+            return;
+        }
+        let text = match config::paths(root, &state.config) {
+            Ok(paths) => logs::read_text(&paths.server_log, 400).unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let Some(warning) = boot_outcome(&text) else {
             return;
         };
-        let state = config::load(&root);
-        if state.status == config::Status::Starting {
-            let text = match config::paths(&root, &state.config) {
-                Ok(paths) => logs::read_text(&paths.server_log, 200).unwrap_or_default(),
-                Err(_) => String::new(),
-            };
-            if text.contains("WFLYSRV0025") {
-                let state = config::set_status(&root, config::Status::Running);
-                self.update_status_item(Some(&state));
-                refresh_all();
-                return;
+        let changed = state.boot_warning.as_deref() != warning.as_deref();
+        let mut next = config::load(root);
+        next.status = config::Status::Running;
+        next.boot_warning = warning;
+        if config::save(root, &next).is_err() {
+            return;
+        }
+        if changed {
+            if let Some(warning) = &next.boot_warning {
+                notify(NotificationLevel::Warning, "WildFly", warning);
             }
         }
+    }
+
+    fn refresh_status(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let Ok(root) = root_of(ctx) else {
+            self.update_status_item(None);
+            return Ok(());
+        };
+        self.sync_boot_status(&root);
+        let state = config::load(&root);
         self.update_status_item(Some(&state));
         refresh_all();
+        Ok(())
     }
 
     fn command(
@@ -597,6 +1016,19 @@ impl WildFly {
                 let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
                 Ok(Some(self.import_idea(&project, &root)?))
             }
+            "export-idea" => {
+                let root = root_of(ctx)?;
+                let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
+                Ok(Some(self.export_idea(&project, &root)?))
+            }
+            "choose-server-config" => {
+                let root = root_of(ctx)?;
+                Ok(Some(self.choose_server_config(&root)?))
+            }
+            "open-server-config" => {
+                let root = root_of(ctx)?;
+                Ok(Some(self.open_server_config(&root)?))
+            }
             "logs" => {
                 host::reveal_view(LOGS)?;
                 Ok(None)
@@ -610,7 +1042,7 @@ impl WildFly {
                 Ok(None)
             }
             "refresh" => {
-                self.refresh_status(ctx);
+                self.refresh_status(ctx)?;
                 refresh_all();
                 Ok(None)
             }
@@ -668,6 +1100,10 @@ impl WildFly {
                     &[("chosen", &chosen)],
                 )))
             }
+            "install-local" => {
+                let root = root_of(ctx)?;
+                Ok(Some(self.install_local(&root)?))
+            }
             "install" => {
                 let root = root_of(ctx)?;
                 let state = config::load(&root);
@@ -697,10 +1133,12 @@ impl WildFly {
             }
             "configure-logging" => {
                 let root = root_of(ctx)?;
-                let paths = config::paths(&root, &config::load(&root).config)?;
-                versions::enable_queries_log(&paths)?;
-                Ok(Some(i18n::t(
-                    "OPENIDEA_QUERIES handler and Hibernate loggers configured in standalone.xml.",
+                let server = config::load(&root).config;
+                let paths = config::paths(&root, &server)?;
+                versions::enable_queries_log(&paths, &server)?;
+                Ok(Some(i18n::tf(
+                    "OPENIDEA_QUERIES handler and Hibernate loggers configured in {name}.",
+                    &[("name", &server.server_config)],
                 )))
             }
             "tail-server" | "tail-queries" => {
@@ -779,7 +1217,7 @@ impl Plugin for WildFly {
             } else if let Some(exit) = event.terminal_exited() {
                 self.on_exit(&exit.id, exit.status, exit.closed, ctx);
             } else if matches!(event, Event::Scheduled) {
-                self.refresh_status(ctx);
+                let _ = self.refresh_status(ctx);
             } else if matches!(event, Event::FilesChanged(_)) {
                 refresh_all();
             }
@@ -851,9 +1289,36 @@ impl Views for WildFly {
             VERSIONS => self.handle_versions(event, ctx),
             ERRORS => self.handle_errors(event, ctx),
             OVERVIEW => {
-                if let ViewEvent::Button(id) = event {
-                    let _ = self.command(&id, ctx, None);
-                    host::refresh_view(OVERVIEW);
+                let root = root_of(ctx)?;
+                match event {
+                    // `reveal_view` does not reliably select a grouped tab.
+                    // Showing the form inline guarantees the button does
+                    // something visible; the command still reveals the tab
+                    // when invoked from Find Action / Tools.
+                    ViewEvent::Button(id) if id == "configure" => {
+                        self.show_config = true;
+                        host::refresh_view(OVERVIEW);
+                    }
+                    ViewEvent::Button(id) if id == "back" => {
+                        self.show_config = false;
+                        host::refresh_view(OVERVIEW);
+                    }
+                    ViewEvent::Button(id) if self.show_config && id == "reset" => {
+                        reset_config(&root)?;
+                        host::refresh_view(OVERVIEW);
+                    }
+                    ViewEvent::Button(id) => self.view_command(&id, ctx, OVERVIEW),
+                    ViewEvent::Field(key, value) if self.show_config => {
+                        apply_config_field(&root, &key, &value)?;
+                        refresh_all();
+                    }
+                    ViewEvent::Activate(key) if key == "deploy" || key == "deploy:action" => {
+                        self.view_command("deploy", ctx, OVERVIEW)
+                    }
+                    ViewEvent::Select(key) if key == "deploy:action" => {
+                        self.view_command("deploy", ctx, OVERVIEW)
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -869,15 +1334,41 @@ impl WildFly {
         };
         let state = config::load(&root);
         let paths = config::paths(&root, &state.config)?;
+        if self.show_config {
+            let fields = self.config_fields(&root, &state.config)?;
+            return Ok(View::new(Body::Form(fields))
+                .button(Button::new("back", &i18n::t("Back to overview")).icon("back"))
+                .button(Button::new("reset", &i18n::t("Restore defaults")).icon("refresh"))
+                .button(
+                    Button::new("open-server-config", &i18n::t("Open profile in editor"))
+                        .icon("edit"),
+                )
+                .status(&i18n::t(
+                    "Configuration is also available in its own tab. Changes are saved per project.",
+                )));
+        }
         let installed = versions::installed(&paths);
         let lines = self.server_lines(&root).unwrap_or_default();
         let error_count = logs::errors(&lines).len();
         let deploys = logs::deploy_states(&paths, &lines);
         let query_count = self.parsed_queries.len();
+        // Explain *why* it is not installed instead of a bare label: the ZIP
+        // may be cached while the extraction never happened.
         let version_detail = if installed {
             i18n::t("installed")
         } else {
-            i18n::t("not installed")
+            let missing = versions::installation_problem(&paths).unwrap_or_default();
+            let hint = if missing.is_empty() {
+                String::new()
+            } else {
+                i18n::tf(" (missing {missing})", &[("missing", &missing)])
+            };
+            let cached = if versions::zip_cached(&paths) {
+                i18n::t(" — ZIP cached, extraction missing: run Install again")
+            } else {
+                String::new()
+            };
+            format!("{}{}{}", i18n::t("not installed"), hint, cached)
         };
 
         let mut items = vec![
@@ -929,6 +1420,14 @@ impl WildFly {
             )
             .parent("server"),
             TreeItem::new(
+                "profile",
+                &i18n::tf(
+                    "Server profile: {name}",
+                    &[("name", &state.config.server_config)],
+                ),
+            )
+            .parent("server"),
+            TreeItem::new(
                 "deploy",
                 &i18n::tf(
                     "Deploy — {count} artifact(s)",
@@ -936,8 +1435,17 @@ impl WildFly {
                 ),
             )
             .icon("package")
+            .detail(&i18n::t("double-click 'Deploy artifact…' below"))
             .expandable(true),
         ];
+        // Always give the node a real child: an expandable tree item with no
+        // children is rendered by the IDE as a perpetual "Loading..." row.
+        items.push(
+            TreeItem::new("deploy:action", &i18n::t("Deploy artifact…"))
+                .parent("deploy")
+                .icon("upload")
+                .detail(&i18n::t("or use Tools › WildFly: Deploy artifact")),
+        );
         for deploy in deploys {
             items.push(
                 TreeItem::new(
@@ -946,6 +1454,15 @@ impl WildFly {
                 )
                 .parent("deploy")
                 .detail(&deploy.detail),
+            );
+        }
+        if let Some(warning) = &state.boot_warning {
+            items.push(
+                TreeItem::new("boot-warning", &clip(warning, 180))
+                    .icon("warning")
+                    .detail(&i18n::t(
+                        "the server is running; these services failed at boot",
+                    )),
             );
         }
         items.push(
@@ -971,17 +1488,25 @@ impl WildFly {
         );
 
         let mut view = View::new(Body::Tree(items));
+        // Buttons with no icon render as text: keep the two most important
+        // commands (Deploy / local install) labelled so they are discoverable.
         for (id, label, icon) in [
-            ("run", "Run", "run"),
-            ("debug", "Debug", "debug"),
-            ("stop", "Stop", "stop"),
-            ("install", "Install", "download"),
-            ("deploy", "Deploy", "export"),
-            ("refresh", "Refresh", "refresh"),
-            ("configure", "Configure", "settings"),
-            ("import-idea", "Import .idea", "folder"),
+            ("run", "Run", Some("run")),
+            ("debug", "Debug", Some("debug")),
+            ("stop", "Stop", Some("stop")),
+            ("install", "Install", Some("download")),
+            ("deploy", "Deploy", None),
+            ("refresh", "Refresh", Some("refresh")),
+            ("configure", "Configure", Some("settings")),
+            ("import-idea", "Import .idea", Some("folder")),
+            ("export-idea", "Export .idea", Some("upload")),
+            ("choose-server-config", "Server profile", Some("file")),
         ] {
-            view = view.button(Button::new(id, &i18n::t(label)).icon(icon));
+            let mut button = Button::new(id, &i18n::t(label));
+            if let Some(icon) = icon {
+                button = button.icon(icon);
+            }
+            view = view.button(button);
         }
         Ok(view.status(&self.status_text(&root)))
     }
@@ -1034,14 +1559,17 @@ impl WildFly {
                 } else {
                     format!("[{}] {}", line.code, first_line(&line.message))
                 };
+                // A ListItem renders label and detail on the same row: a long
+                // wrapping label plus a three-part detail overlap each other.
+                // Keep both to a single short line.
+                let label = clip(&label.replace(['\n', '\t'], " "), 100);
                 ListItem::new(&line.no.to_string(), &label)
                     .icon("error")
                     .detail(&i18n::tf(
-                        "line {line} · {timestamp} · {logger}",
+                        "line {line} · {time}",
                         &[
                             ("line", &line.no.to_string()),
-                            ("timestamp", &line.timestamp),
-                            ("logger", &line.logger),
+                            ("time", &short_time(&line.timestamp)),
                         ],
                     ))
             })
@@ -1058,19 +1586,15 @@ impl WildFly {
             )))
     }
 
-    fn render_config(&mut self, ctx: &Invocation) -> Result<View, Error> {
-        let Ok(root) = root_of(ctx) else {
-            return Ok(View::message(&i18n::t(
-                "Open a project to configure WildFly.",
-            )));
-        };
-        let config = config::load(&root).config;
+    fn config_fields(&self, root: &str, config: &config::Config) -> Result<Vec<Field>, Error> {
         let choices: Vec<String> = self.catalog();
         let gc_choices = vec!["default", "g1", "zgc", "parallel", "serial", "shenandoah"]
             .into_iter()
             .map(String::from)
             .collect();
-        let fields = vec![
+        let paths = config::paths(root, config)?;
+        let profile_choices = config::available_server_configs(&paths, &config.server_config);
+        Ok(vec![
             Field::new(
                 "version",
                 &i18n::t("WildFly version"),
@@ -1126,11 +1650,29 @@ impl WildFly {
                 &i18n::t("Server arguments"),
                 FieldValue::Text(config.server_args.clone()),
             ),
-        ];
+            Field::new(
+                "serverConfig",
+                &i18n::t("Server profile (standalone*.xml)"),
+                FieldValue::Choice(profile_choices, config.server_config.clone()),
+            ),
+        ])
+    }
+
+    fn render_config(&mut self, ctx: &Invocation) -> Result<View, Error> {
+        let Ok(root) = root_of(ctx) else {
+            return Ok(View::message(&i18n::t(
+                "Open a project to configure WildFly.",
+            )));
+        };
+        let config = config::load(&root).config;
+        let fields = self.config_fields(&root, &config)?;
         Ok(View::new(Body::Form(fields))
             .button(Button::new("reset", &i18n::t("Restore defaults")).icon("refresh"))
+            .button(
+                Button::new("open-server-config", &i18n::t("Open profile in editor")).icon("edit"),
+            )
             .status(&i18n::t(
-                "Changes are saved per project and applied on the next Run/Debug. Use 'Import .idea' to bring over IntelliJ options.",
+                "Changes are saved per project and applied on the next Run/Debug. Use 'Import .idea' / 'Export .idea' for IntelliJ.",
             )))
     }
 
@@ -1138,7 +1680,7 @@ impl WildFly {
         let root = root_of(ctx).unwrap_or_default();
         let selected = config::load(&root).config.version;
         let catalog = self.catalog();
-        let items: Vec<ListItem> = catalog
+        let mut items: Vec<ListItem> = catalog
             .iter()
             .map(|version| {
                 let mut fake = config::Config::for_root(&root);
@@ -1160,48 +1702,36 @@ impl WildFly {
                     .detail(&detail)
             })
             .collect();
+        // Local ZIPs are first-class entries here: selecting one points the
+        // project at it, so Install never downloads again.
+        for zip in versions::cached_zips() {
+            let version = versions::version_from_zip(&zip)
+                .unwrap_or_else(|| zip.rsplit(['/', '\\']).next().unwrap_or(&zip).to_owned());
+            let label = i18n::tf("{version} (local ZIP)", &[("version", &version)]);
+            items.push(
+                ListItem::new(&format!("local:{zip}"), &label)
+                    .icon("archive")
+                    .detail(&i18n::tf("no download — {zip}", &[("zip", &zip)])),
+            );
+        }
         Ok(View::new(Body::List(items))
             .button(Button::new("refresh", &i18n::t("Refresh catalog")).icon("refresh"))
             .button(Button::new("install", &i18n::t("Install selected version")).icon("download"))
+            .button(Button::new("install-local", &i18n::t("Install local ZIP")))
             .status(&i18n::t(
-                "Select a version for this project; each project can use a different version.",
+                "Select a version for this project; local ZIP entries skip the download.",
             )))
     }
 
     fn handle_config(&mut self, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         let root = root_of(ctx)?;
-        let mut state = config::load(&root);
         match event {
-            ViewEvent::Button(id) if id == "reset" => {
-                state.config = config::Config::for_root(&root);
-                state.config.version = config::default_version();
-                config::save(&root, &state)?;
+            ViewEvent::Button(id) if id == "reset" => reset_config(&root)?,
+            ViewEvent::Button(id) if id == "open-server-config" => {
+                let _ = self.open_server_config(&root)?;
+                return Ok(());
             }
-            ViewEvent::Field(key, value) => {
-                let old = state.config.clone();
-                match key.as_str() {
-                    "version" => state.config.version = value,
-                    "httpPort" => state.config.http_port = value.parse().unwrap_or(old.http_port),
-                    "managementPort" => {
-                        state.config.management_port = value.parse().unwrap_or(old.management_port)
-                    }
-                    "debugPort" => {
-                        state.config.debug_port = value.parse().unwrap_or(old.debug_port)
-                    }
-                    "portOffset" => {
-                        state.config.port_offset = value.parse().unwrap_or(old.port_offset);
-                        state.config.rebase_ports(&old);
-                    }
-                    "bindAddress" => state.config.bind_address = value,
-                    "xms" => state.config.xms = value,
-                    "xmx" => state.config.xmx = value,
-                    "gc" => state.config.gc = value,
-                    "javaOpts" => state.config.java_opts = value,
-                    "serverArgs" => state.config.server_args = value,
-                    _ => {}
-                }
-                config::save(&root, &state)?;
-            }
+            ViewEvent::Field(key, value) => apply_config_field(&root, &key, &value)?,
             _ => {}
         }
         refresh_all();
@@ -1211,20 +1741,30 @@ impl WildFly {
     fn handle_versions(&mut self, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         let root = root_of(ctx)?;
         match event {
-            ViewEvent::Select(version) | ViewEvent::Activate(version) => {
-                if arg_is_version(&version) {
-                    let mut state = config::load(&root);
-                    state.config.version = version;
-                    config::save(&root, &state)?;
-                    refresh_all();
+            ViewEvent::Select(key) | ViewEvent::Activate(key) => {
+                let mut state = config::load(&root);
+                if let Some(zip) = key.strip_prefix("local:") {
+                    // A local ZIP both selects its version and becomes the
+                    // source for Install (no download).
+                    if let Some(version) = versions::version_from_zip(zip) {
+                        state.config.version = version;
+                    }
+                    state.local_zip = Some(zip.to_owned());
+                } else if arg_is_version(&key) {
+                    state.config.version = key;
+                    state.local_zip = None;
+                } else {
+                    return Ok(());
                 }
+                config::save(&root, &state)?;
+                refresh_all();
             }
             ViewEvent::Button(id) if id == "refresh" => {
                 self.catalog = versions::list_versions();
                 refresh_all();
             }
-            ViewEvent::Button(id) if id == "install" => {
-                let _ = self.command("install", ctx, None);
+            ViewEvent::Button(id) if id == "install" || id == "install-local" => {
+                self.view_command(&id, ctx, VERSIONS);
             }
             _ => {}
         }
@@ -1321,6 +1861,8 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
 
+    /// Parser fixture only — not shipped in the plugin's commands.
+    const SAMPLE_QUERIES: &str = include_str!("../samples/queries.log");
     const ROOT: &str = "/work/meu-projeto";
 
     fn host() -> MockHost {
@@ -1333,6 +1875,7 @@ mod tests {
             "process:unzip",
             "process:tail",
             "clipboard",
+            "project.write",
         ]);
         host.set_project_root(Some(ROOT));
         host
@@ -1349,6 +1892,12 @@ mod tests {
         .unwrap();
         host.add_external_file(&paths.jboss_modules, "");
         host.add_external_file(&paths.standalone_script, "");
+        // `installed()` also requires standalone/configuration to exist; in the
+        // mock a directory exists when a file lives under it.
+        host.add_external_file(
+            &config::join(&paths.configuration, "standalone.xml"),
+            "<server/>",
+        );
     }
 
     fn server_log(host: &MockHost, version: &str, text: &str) {
@@ -1518,36 +2067,91 @@ mod tests {
         );
     }
 
+    fn process_ok() -> openidea_plugin::ProcessOutput {
+        openidea_plugin::ProcessOutput {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
     #[test]
-    fn install_uses_curl_and_unzip_behind_a_task() {
+    fn install_runs_unzip_behind_a_task_and_fails_loudly_on_a_bad_extraction() {
+        // Regression for "installed but not installed": a successful `unzip`
+        // that produces no WildFly layout must be an error, not a success.
         let host = host();
-        host.on_process("curl", |_args, _| {
-            Ok(openidea_plugin::ProcessOutput {
-                status: Some(0),
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        });
-        host.on_process("unzip", |_args, _| {
-            Ok(openidea_plugin::ProcessOutput {
-                status: Some(0),
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        });
+        host.on_process("curl", |_args, _| Ok(process_ok()));
+        host.on_process("unzip", |_args, _| Ok(process_ok()));
         let paths = config::paths(ROOT, &config::Config::for_root(ROOT)).unwrap();
-        // The ZIP is cached, so only `unzip` runs. The distribution itself is
-        // not pre-registered: `install()` must actually invoke the extractor.
-        host.add_external_file(&paths.zip, "zip");
+        host.add_external_file(&paths.zip, "zip"); // cached: no download
         let mut plugin = WildFly::default();
-        let home = plugin
+        let error = plugin
             .run_command("install", &host.invocation(), None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(home, paths.home);
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("incomplete"), "{error:?}");
         assert!(host.tasks().len() == 1);
         let runs = host.process_runs();
         assert!(runs.iter().any(|r| r.program == "unzip"));
+        assert!(!runs.iter().any(|r| r.program == "curl"));
+    }
+
+    #[test]
+    fn install_local_never_downloads_and_reuses_the_zip() {
+        let host = host();
+        host.on_process("curl", |_args, _| Ok(process_ok()));
+        host.on_process("unzip", |_args, _| Ok(process_ok()));
+        let plugin_dir = host::fs::plugin_dir().unwrap();
+        let zip = config::join(&plugin_dir, "wildfly-42.0.0.Final.zip");
+        host.add_external_file(&zip, "zip"); // appears in cached_zips()
+        // The extracted root is wildfly-42.0.0.Final/: register its markers.
+        let mut server = config::Config::for_root(ROOT);
+        server.version = "42.0.0.Final".into();
+        let paths = config::paths(ROOT, &server).unwrap();
+        host.add_external_file(&paths.jboss_modules, "");
+        host.add_external_file(
+            &config::join(&paths.configuration, "standalone.xml"),
+            "<server/>",
+        );
+        host.answer_next_prompt(Some(&[zip.as_str()])); // pick the cached ZIP
+        let mut plugin = WildFly::default();
+        let out = plugin
+            .run_command("install-local", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(out.contains("42.0.0.Final"), "{out}");
+        let state = config::load(ROOT);
+        assert_eq!(state.config.version, "42.0.0.Final");
+        assert_eq!(state.local_zip.as_deref(), Some(zip.as_str()));
+        let runs = host.process_runs();
+        assert!(runs.iter().any(|r| r.program == "unzip"));
+        assert!(
+            !runs.iter().any(|r| r.program == "curl"),
+            "must not download"
+        );
+        let unzip = runs.iter().find(|r| r.program == "unzip").unwrap();
+        assert!(unzip.args.iter().any(|a| a == &zip));
+    }
+
+    #[test]
+    fn a_cached_local_zip_skips_the_download_on_a_plain_install() {
+        let host = host();
+        host.on_process("curl", |_args, _| Ok(process_ok()));
+        host.on_process("unzip", |_args, _| Ok(process_ok()));
+        let local = "/opt/wildfly-37.0.1.Final.zip";
+        let mut state = config::load(ROOT);
+        state.local_zip = Some(local.into());
+        config::save(ROOT, &state).unwrap();
+        let mut plugin = WildFly::default();
+        // No markers are registered, so extraction fails loudly — but the
+        // important part is which ZIP was handed to unzip (no curl at all).
+        let _ = plugin.run_command("install", &host.invocation(), None);
+        let runs = host.process_runs();
+        assert!(
+            !runs.iter().any(|r| r.program == "curl"),
+            "must not download"
+        );
+        let unzip = runs.iter().find(|r| r.program == "unzip").unwrap();
+        assert!(unzip.args.iter().any(|a| a == local));
     }
 
     #[test]
@@ -1604,6 +2208,9 @@ mod tests {
         let paths = config::paths(ROOT, &config::Config::for_root(ROOT)).unwrap();
         host.add_external_file(&config::join(&paths.deployments, ".keep"), "");
         host.add_file("/work/meu-projeto/target/app.war", "war-bytes");
+        // Deploy always offers a choice (even with one artifact), unless
+        // autoDeploySingle is enabled.
+        host.answer_next_prompt(Some(&["/work/meu-projeto/target/app.war"]));
         let mut plugin = WildFly::default();
         let out = plugin
             .run_command("deploy", &host.invocation(), None)
@@ -1611,6 +2218,56 @@ mod tests {
             .unwrap();
         assert!(out.contains("app.war"));
         assert_eq!(config::load(ROOT).artifact.as_deref(), Some("app.war"));
+    }
+
+    #[test]
+    fn deploy_offers_every_war_and_ear_for_selection() {
+        let host = host();
+        let paths = config::paths(ROOT, &config::Config::for_root(ROOT)).unwrap();
+        host.add_external_file(&config::join(&paths.deployments, ".keep"), "");
+        host.add_file("/work/meu-projeto/target/web.war", "web");
+        host.add_file("/work/meu-projeto/target/service.ear", "ear");
+        // Pick the EAR, not the first (WAR) artifact.
+        host.answer_next_prompt(Some(&["/work/meu-projeto/target/service.ear"]));
+        let mut plugin = WildFly::default();
+        plugin
+            .run_command("deploy", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(config::load(ROOT).artifact.as_deref(), Some("service.ear"));
+    }
+
+    #[test]
+    fn auto_deploy_single_skips_the_picker() {
+        let host = host();
+        let paths = config::paths(ROOT, &config::Config::for_root(ROOT)).unwrap();
+        host.add_external_file(&config::join(&paths.deployments, ".keep"), "");
+        host.add_file("/work/meu-projeto/target/app.war", "war-bytes");
+        host.set_setting("autoDeploySingle", "true");
+        let mut plugin = WildFly::default();
+        plugin
+            .run_command("deploy", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(config::load(ROOT).artifact.as_deref(), Some("app.war"));
+    }
+
+    #[test]
+    fn a_failed_view_deploy_error_is_not_swallowed() {
+        let host = host();
+        // No WildFly installed -> deployments/ missing. A double click on the
+        // tree row must surface an error notification, not silence.
+        let mut plugin = WildFly::default();
+        let result = plugin.handle(
+            OVERVIEW,
+            ViewEvent::Activate("deploy:action".into()),
+            &host.invocation(),
+        );
+        assert!(result.is_ok());
+        let errors: Vec<_> = host
+            .notifications()
+            .into_iter()
+            .filter(|n| n.level == NotificationLevel::Error)
+            .collect();
+        assert!(!errors.is_empty(), "the failure must be shown to the user");
     }
 
     #[test]
@@ -1704,7 +2361,7 @@ mod tests {
         assert_eq!(state.config.gc, "zgc");
         assert_eq!(state.config.port_offset, 100);
         assert_eq!(state.config.http_port, 8180);
-        assert_eq!(state.config.server_args, "-c standalone-full.xml");
+        assert_eq!(state.config.server_config, "standalone-full.xml");
         assert_eq!(state.artifact.as_deref(), Some("app.war"));
         assert!(state.idea_imported);
     }
@@ -1745,6 +2402,294 @@ mod tests {
             1,
             "no second offer"
         );
+    }
+
+    #[test]
+    fn choosing_a_server_profile_is_persisted_and_used_by_java_args() {
+        let host = host();
+        host.answer_next_prompt(Some(&["standalone-full.xml"]));
+        let mut plugin = WildFly::default();
+        plugin
+            .run_command("choose-server-config", &host.invocation(), None)
+            .unwrap();
+        let state = config::load(ROOT);
+        assert_eq!(state.config.server_config, "standalone-full.xml");
+        let paths = config::paths(ROOT, &state.config).unwrap();
+        let args = config::java_args(&state.config, &paths, false, false);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "standalone-full.xml")
+        );
+    }
+
+    #[test]
+    fn opening_the_server_profile_brings_it_into_the_editor() {
+        let host = host();
+        let state = config::load(ROOT);
+        let paths = config::paths(ROOT, &state.config).unwrap();
+        let path = config::server_config_path(&paths, &state.config);
+        host.add_external_file(&path, "<server/>");
+        let mut plugin = WildFly::default();
+        let out = plugin
+            .run_command("open-server-config", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(out.contains("standalone.xml"), "{out}");
+        assert_eq!(host.editor_text(), "<server/>");
+    }
+
+    #[test]
+    fn opening_a_missing_profile_explains_the_install_step() {
+        let host = host();
+        let mut plugin = WildFly::default();
+        let error = plugin
+            .run_command("open-server-config", &host.invocation(), None)
+            .unwrap_err();
+        let text = format!("{error:?}");
+        assert!(text.contains("standalone.xml"), "{text}");
+    }
+
+    #[test]
+    fn exporting_writes_an_intellij_run_configuration() {
+        let host = host();
+        let mut plugin = WildFly::default();
+        let out = plugin
+            .run_command("export-idea", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(out.contains(".run/WildFly.run.xml"), "{out}");
+        let project = host.invocation().project().unwrap();
+        let xml = project.read_file(idea::EXPORT_PATH).unwrap();
+        assert!(xml.contains("JBossConfiguration"));
+        assert!(xml.contains("standalone.xml"));
+        assert!(xml.contains("VM_PARAMETERS"));
+    }
+
+    #[test]
+    fn exporting_asks_before_overwriting_an_existing_run_file() {
+        let host = host();
+        host.add_file(idea::EXPORT_PATH, "existing");
+        host.answer_next_prompt(None); // dismissed
+        let mut plugin = WildFly::default();
+        let out = plugin
+            .run_command("export-idea", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(out.to_ascii_lowercase().contains("cancel"));
+        let project = host.invocation().project().unwrap();
+        assert_eq!(project.read_file(idea::EXPORT_PATH).unwrap(), "existing");
+    }
+
+    #[test]
+    fn idea_artifacts_alone_are_saved_as_deploy_candidates() {
+        let host = host();
+        host.add_file(
+            ".idea/artifacts/app.xml",
+            r##"<component name="ArtifactManager"><artifact type="war" name="app:war"><output-path>$PROJECT_DIR$/out/app.war</output-path></artifact></component>"##,
+        );
+        host.answer_next_prompt(Some(&["ok"]));
+        let mut plugin = WildFly::default();
+        let out = plugin
+            .run_command("import-idea", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(out.contains("app.war"), "{out}");
+        assert_eq!(
+            config::load(ROOT).artifact_candidates,
+            vec!["app.war".to_owned()]
+        );
+        assert!(config::load(ROOT).idea_imported);
+    }
+
+    #[test]
+    fn configure_button_shows_a_working_form_in_the_overview_tab() {
+        let host = host();
+        let mut plugin = WildFly::default();
+        plugin
+            .handle(
+                OVERVIEW,
+                ViewEvent::Button("configure".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        let view = plugin.render(OVERVIEW, None, &host.invocation()).unwrap();
+        assert!(matches!(view.body, Body::Form(_)));
+        plugin
+            .handle(
+                OVERVIEW,
+                ViewEvent::Field("xmx".into(), "4096m".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(config::load(ROOT).config.xmx, "4096m");
+        plugin
+            .handle(
+                OVERVIEW,
+                ViewEvent::Button("back".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert!(matches!(
+            plugin
+                .render(OVERVIEW, None, &host.invocation())
+                .unwrap()
+                .body,
+            Body::Tree(_)
+        ));
+    }
+
+    #[test]
+    fn sample_queries_exercise_binding_and_jpql_conversion() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let parsed = queries::parse_queries(SAMPLE_QUERIES);
+        assert!(parsed.len() >= 8, "only {} queries parsed", parsed.len());
+        assert_eq!(parsed[0].binds.len(), 2);
+        let bound = queries::bind_query(&parsed[0]);
+        assert!(bound.contains("'bruno'"), "{bound}");
+        assert!(bound.contains("=1"), "{bound}"); // BOOLEAN true -> 1
+        let insert = parsed.iter().find(|q| q.sql.starts_with("insert")).unwrap();
+        let inserted = queries::bind_query(insert);
+        assert!(inserted.contains("'O''Brien'"), "{inserted}");
+        assert!(inserted.contains("NULL"), "{inserted}");
+        let jpql = parsed.iter().find(|q| q.sql.contains(":name")).unwrap();
+        assert!(queries::bind_query(jpql).contains("'bruno'"));
+        assert!(queries::bind_query(jpql).contains("18"));
+        let native = queries::to_native(&jpql.sql);
+        assert!(native.converted);
+        assert!(native.sql.contains("from users u"), "{}", native.sql);
+    }
+
+    #[test]
+    fn errors_rows_are_short_enough_not_to_overlap() {
+        let host = host();
+        let mut long = String::from(
+            "2026-11-26 12:04:37,891 ERROR [org.jboss.as] (Controller Boot Thread) WFLYSRV0026: ",
+        );
+        long.push_str(&"started with a very long message ".repeat(8));
+        server_log(&host, config::DEFAULT_VERSION, &long);
+        let mut plugin = WildFly::default();
+        let view = plugin.render(ERRORS, None, &host.invocation()).unwrap();
+        let Body::List(items) = view.body else {
+            panic!("expected a list")
+        };
+        for item in &items {
+            assert!(
+                item.label.chars().count() <= 101,
+                "label too long: {}",
+                item.label
+            );
+            assert!(!item.label.contains('\n'));
+            let detail = item.detail.as_deref().unwrap_or("");
+            assert!(detail.chars().count() <= 24, "detail too long: {detail}");
+            assert!(!detail.contains('\n'));
+        }
+        assert_eq!(short_time("2026-11-26 12:04:37,891"), "12:04:37");
+        assert_eq!(short_time("2026-11-26T12:04:37.123Z"), "12:04:37");
+    }
+
+    #[test]
+    fn a_boot_with_errors_is_still_running_and_warns() {
+        let host = host();
+        let log = concat!(
+            "2026-11-26 12:04:37,334 ERROR [org.jboss.msc.service.fail] MSC000001: No marshaller registered for Protobuf type java.util.LinkedHashMap\n",
+            "2026-11-26 12:04:37,891 ERROR [org.jboss.as] WFLYSRV0026: WildFly 42.0.0.Final started (with errors) in 3010ms - Started 391 of 605 services (2 services failed or missing dependencies, 369 services are lazy) - Server configuration file in use: standalone.xml\n"
+        );
+        server_log(&host, config::DEFAULT_VERSION, log);
+        config::set_status(ROOT, config::Status::Starting);
+        let mut plugin = WildFly::default();
+        plugin.refresh_status(&host.invocation()).unwrap();
+        let state = config::load(ROOT);
+        assert_eq!(state.status, config::Status::Running);
+        assert!(
+            state
+                .boot_warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("2 service")
+        );
+        assert!(
+            host.notifications()
+                .iter()
+                .any(|n| n.level == NotificationLevel::Warning)
+        );
+    }
+
+    #[test]
+    fn a_render_detects_the_boot_without_waiting_for_the_scheduled_tick() {
+        let host = host();
+        server_log(
+            &host,
+            config::DEFAULT_VERSION,
+            "2026-11-26 12:04:37,891 ERROR [org.jboss.as] WFLYSRV0026: WildFly started (with errors) in 3010ms - Started 391 of 605 services (2 services failed or missing dependencies)\n",
+        );
+        config::set_status(ROOT, config::Status::Starting);
+        let mut plugin = WildFly::default();
+        let view = plugin.render(OVERVIEW, None, &host.invocation()).unwrap();
+        assert_eq!(config::load(ROOT).status, config::Status::Running);
+        assert!(view.status.as_deref().unwrap_or("").contains("2 service"));
+    }
+
+    #[test]
+    fn boot_outcome_distinguishes_clean_and_failed_boots() {
+        assert_eq!(
+            boot_outcome("... WFLYSRV0025: WildFly started in 2000ms"),
+            Some(None)
+        );
+        assert_eq!(boot_outcome("still booting"), None);
+        assert_eq!(
+            failed_services("Started 391 of 605 services (2 services failed)"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn versions_view_owns_the_local_zip_install() {
+        let host = host();
+        let plugin_dir = host::fs::plugin_dir().unwrap();
+        let zip = config::join(&plugin_dir, "wildfly-42.0.0.Final.zip");
+        host.add_external_file(&zip, "zip");
+        let mut plugin = WildFly::default();
+        let view = plugin.render(VERSIONS, None, &host.invocation()).unwrap();
+        assert!(view.toolbar.iter().any(|b| b.id == "install-local"));
+        let Body::List(items) = view.body else {
+            panic!("expected a list")
+        };
+        assert!(items.iter().any(|i| i.key == format!("local:{zip}")));
+        // It no longer clutters the overview toolbar.
+        let overview = plugin.render(OVERVIEW, None, &host.invocation()).unwrap();
+        assert!(!overview.toolbar.iter().any(|b| b.id == "install-local"));
+    }
+
+    #[test]
+    fn selecting_a_local_zip_entry_points_install_at_it() {
+        let host = host();
+        let plugin_dir = host::fs::plugin_dir().unwrap();
+        let zip = config::join(&plugin_dir, "wildfly-42.0.0.Final.zip");
+        host.add_external_file(&zip, "zip");
+        let mut plugin = WildFly::default();
+        plugin
+            .handle(
+                VERSIONS,
+                ViewEvent::Select(format!("local:{zip}")),
+                &host.invocation(),
+            )
+            .unwrap();
+        let state = config::load(ROOT);
+        assert_eq!(state.config.version, "42.0.0.Final");
+        assert_eq!(state.local_zip.as_deref(), Some(zip.as_str()));
+    }
+
+    #[test]
+    fn deploy_error_mentions_intellij_artifact_candidates() {
+        let host = host();
+        let mut state = config::load(ROOT);
+        state.artifact_candidates = vec!["app.war".into(), "service.ear".into()];
+        config::save(ROOT, &state).unwrap();
+        let mut plugin = WildFly::default();
+        let error = plugin
+            .run_command("deploy", &host.invocation(), None)
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("app.war"));
     }
 
     #[test]

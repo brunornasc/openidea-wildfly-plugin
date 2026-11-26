@@ -25,8 +25,10 @@ loads), the views and the capabilities the code needs.
   (`wildfly:state:<root-hash>`): version, ports, JVM options, status and the
   deployed artifact. Changing one project never affects another.
 - **Instance isolation**: every project extracts the distribution into
-  `<plugin_dir>/instances/<project>/wildfly-<version>/`. No `standalone/`
-  directory, log, deployment or process is shared.
+  `<plugin_dir>/<project-hash>/wildfly-<version>/`. No `standalone/`
+  directory, log, deployment or process is shared. The per-project folder sits
+  directly under the plugin data dir because `unzip -d` only creates the leaf
+  directory — its parent must already exist.
 - **Port isolation**: `port_offset` is derived from the project path
   (`0..390`, steps of 10), so HTTP/management/JDWP are `8080/9990/8787 + offset`.
   Several projects can run at the same time without fighting over 8080/9990.
@@ -38,11 +40,26 @@ loads), the views and the capabilities the code needs.
   `curl -fL` to fetch `wildfly-<version>.zip` (cached in `<plugin_dir>`) and
   `unzip -q -o` to extract it into the project's directory, behind a
   cancellable IDE task. The ZIP is shared between projects; extraction is not.
+- **Install without downloading**: this lives in the **Versions** view — a
+  labelled **Install local ZIP** button plus one list entry per ZIP already
+  cached in `<plugin_dir>` (`<version> (local ZIP)`). Selecting such an entry
+  sets the version and the project's ZIP source at once, so `Install selected
+  version` never downloads. `WildFly: Install from local ZIP (no download)`
+  also works from Find Action / Tools and lets you type any absolute path to
+  another local ZIP. It never calls `curl`, always re-extracts, derives the
+  version from the ZIP name and remembers the choice per project, so a plain
+  `Install` reuses it too. A global `localZip` setting does the same for every
+  project. The `unzip` process reads the file itself, so paths outside the
+  plugin directory need no `fs.read` grant.
 - Installation patches this project's `standalone.xml`: it creates the
   `OPENIDEA_QUERIES` handler (`queries.log`) and the `org.hibernate.SQL`,
   `org.hibernate.orm.jdbc.bind` and `org.hibernate.type.descriptor.sql` loggers.
   `WildFly: Enable queries.log (Hibernate logging)` re-applies the idempotent
   patch.
+- Installation **fails loudly** if `unzip` succeeds but the expected layout
+  (`jboss-modules.jar` + `standalone/configuration`) is missing — no more
+  "installed but not installed". The overview explains what is missing and
+  whether the ZIP is only cached.
 
 ### 2. Run and Debug
 
@@ -74,8 +91,15 @@ The `launch_configurations` export publishes two configurations per project:
 - The **WildFly** view lists each artifact with its state, combining deployment
   scanner marker files (`.deployed`, `.failed`, `.isdeploying`, `.undeployed`, …)
   with `WFLYUT0021`/`WFLYUT0022` events from `server.log`.
-- `WildFly: Deploy artifact` finds `.war`/`.ear` files in the project
-  (`target/`, `build/libs/`, …) and copies one to `standalone/deployments/`.
+- `WildFly: Deploy artifact` finds every `.war`/`.ear` in the project — from
+  the project index **and** from classic output paths probed on disk with
+  `Project::exists` (the index often hides generated folders like `target/`),
+  plus artifact names imported from `.idea/artifacts/*.xml`. It then **always
+  opens a picker** so nothing is chosen automatically: real projects have
+  several wars and even an EAR, and the picker labels each with its type and
+  full path. Enable `autoDeploySingle` to skip the dialog when there is exactly
+  one artifact. Success and failure are always notified (view clicks do not
+  surface a command's return value or errors).
 - `WildFly: Stop server` sends `:shutdown` through `jboss-cli`.
 
 ### 4. Live `server.log` with filters
@@ -99,7 +123,10 @@ The `launch_configurations` export publishes two configurations per project:
 - `queries::parse_queries` recognises Hibernate 5 (`Hibernate: …`,
   `binding parameter [1] as [VARCHAR] - [value]`) and 6
   (`[org.hibernate.SQL]`, `binding parameter (1: VARCHAR) <- [value]`),
-  including named parameters.
+  including **named** parameters (`(:name: VARCHAR) <- [value]`),
+  positional (`?N`), nulls, booleans and quote escaping.
+- `samples/queries.log` in this repository is a **parser test fixture** only
+  (eight queries in all those formats); there is no plugin command for it.
 - Each query appears in the **Hibernate queries** tab with its binds and two
   actions:
   - **Binding** replaces `?`, `?N` and `:name` with the logged values, quoting
@@ -133,9 +160,12 @@ The **Configuration** view (form) and `host::setting*` (Settings › Plugins):
 | GC | `g1` | `default`, `g1`, `zgc`, `parallel`, `serial`, `shenandoah` |
 | Other JVM options | — | free `-D…`, `-XX:…` (quotes respected) |
 | Server arguments | — | after `org.jboss.as.standalone` |
+| Server profile | `standalone.xml` | which `standalone*.xml` to boot (`-c <name>`) and to open/edit |
 
-`defaultVersion`, `tailLines`, `pollMs`, `downloadUrl` and `hibernateSource`
-are also in `settings.schema.json`. Each change is saved per project and
+`language`, `defaultVersion`, `localZip`, `tailLines`, `pollMs`, `downloadUrl`,
+`hibernateSource` and `autoDeploySingle` are also in `settings.schema.json`.
+`localZip` is an absolute path to a WildFly ZIP on the machine: when set,
+**every** Install skips the download. Each change is saved per project and
 applied on the next Run/Debug. Options can also come from an IntelliJ
 configuration (below).
 
@@ -157,14 +187,54 @@ plugin reads it:
 
 Mapped settings: WildFly version from `JBOSS_HOME`/`SERVER_NAME`, `-Xms`/`-Xmx`,
 GC flags, `PORT_OFFSET`/`-Djboss.socket.binding.port-offset`, HTTP and management
-ports, JDWP port, `PROGRAM_PARAMETERS`, other `-D…`/`-XX:…` flags and the
+ports, JDWP port, `PROGRAM_PARAMETERS` (`-c <profile>` becomes the **server
+profile**, the rest become server arguments), other `-D…`/`-XX:…` flags and the
 deployment artifact.
+
+Artifacts also come from **`.idea/artifacts/*.xml`**: `<artifact name="app:war">`
+and `<output-path>` entries ending in `.war`/`.ear` are collected as deploy
+candidates, normalizing `$PROJECT_DIR$`. They are stored per project
+(`artifact_candidates`) and the **Deploy artifact** command looks them up by
+name anywhere in the project; if none has been built, the error names them.
 
 **Deliberately not imported** (and listed in the summary): `JBOSS_HOME` and the
 installation path (the plugin keeps its own isolated distribution per project),
 an alternative JDK (the approved `java` on PATH is used), credentials and
 environment variables. The parser tolerates differences between IntelliJ
 versions by scanning all option values for `-X`, `-D` and `jdwp`.
+
+### 6.2 Exporting back to IntelliJ
+
+`WildFly: Export IntelliJ settings (.run)` writes the current per-project
+configuration to **`.run/WildFly.run.xml`** — the shared location IntelliJ and
+OpenIDEA's own importer both read. It emits a `JBossConfiguration` with
+`JBOSS_HOME` (this project's isolated install), `VM_PARAMETERS`,
+`PROGRAM_PARAMETERS` (including `-c <profile>`), `PORT`, `PORT_OFFSET` and the
+deployment artifact. Because it uses exactly the `option` names the importer
+understands, exporting and importing again round-trips (covered by a test).
+
+- If the file already exists, the command **asks before overwriting** it.
+- It needs the optional **`project.write`** capability; without it the command
+  explains how to grant it in Settings › Plugins. It writes only that one file.
+
+### 6.3 Choosing and editing the `standalone*.xml` profile
+
+WildFly ships several profiles (`standalone.xml`, `standalone-full.xml`,
+`standalone-ha.xml`, `standalone-full-ha.xml`, …). The plugin lists the ones
+actually present in `<install>/standalone/configuration/` (and falls back to the
+standard list before the distribution is installed):
+
+- The **Configuration** view has a **Server profile** choice and an
+  **Open profile in editor** button; `WildFly: Choose server profile` and
+  `WildFly: Open server profile in editor` do the same from Find Action.
+- The selection is saved per project and passed as `-c <name>` on the next
+  Run/Debug (unless `server_args` already contains `-c`/`--server-config`).
+- **Open in editor** opens the file from the plugin's private directory, so it
+  needs no extra grant and edits cannot leak into another project. It is the
+  same file the `queries.log` handler is installed into, so selecting a
+  different profile also moves the Hibernate appender patch there.
+- If the profile is missing (version not installed yet) the command explains
+  the install step instead of failing obscurely.
 
 ### 7. Error list from `server.log`
 
@@ -185,20 +255,25 @@ All grouped in the bottom **WildFly** tool window:
 
 | View | Contents |
 | --- | --- |
-| `overview` | Tree: server/status/version/ports/JVM/directory, deployment per artifact, error and query counts + Run/Debug/Stop/Install/Deploy/Refresh/Configure/Import .idea toolbar |
+| `overview` | Tree: server/status/version/ports/JVM/directory (with install diagnostics), deployment per artifact + a clickable **Deploy artifact…** row, error and query counts. Toolbar: Run/Debug/Stop/Install/**Deploy** (labelled text)/Refresh/Configure/Import .idea/Export .idea/Server profile. **Configure shows the form inline** in this tab (grouped-tab `reveal_view` is not reliable), with Back/Reset/Open profile buttons. |
 | `logs` | Live `server.log` and `queries.log` with filters + Hibernate queries |
 | `errors` | Navigable error list |
-| `config` | Startup form |
-| `versions` | Version catalogue (select/install) |
+| `config` | Startup form (incl. server profile choice) + Open profile in editor |
+| `versions` | Release catalogue, **local ZIP entries** (`<version> (local ZIP)`), and the **Install local ZIP** / Install selected / Refresh catalog buttons |
 
 ## Commands
 
 `WildFly: Overview`, `Run`, `Debug`, `Stop server`, `Status`, `Select version`,
-`Download and install version`, `Configure startup`, `Deploy artifact`,
-`Live logs`, `Error list`, `Tail server.log`, `Tail queries.log`,
-`Hibernate queries`, `Bind query values`, `Convert JPQL query to native SQL`,
-`Enable queries.log (Hibernate logging)`, `Import IntelliJ settings (.idea)`
-and `Refresh`.
+`Download and install version`, **`Install from local ZIP (no download)`**
+(also a button in the Versions view), `Configure startup`, `Deploy artifact`,
+`Live logs`, `Error list`,
+`Tail server.log`, `Tail queries.log`, `Hibernate queries`, `Bind query values`,
+`Convert JPQL query to native SQL`, `Enable queries.log (Hibernate logging)`,
+`Import IntelliJ settings (.idea)`, `Export IntelliJ settings (.run)`,
+`Choose server profile (standalone*.xml)`, `Open server profile in editor`
+and `Refresh`. The most-used ones (`Install from local ZIP`, `Deploy`,
+`Live logs`, `Error list`) are also in the **Tools** menu; Deploy is a labelled
+toolbar button and a clickable tree row.
 
 ## Capabilities
 
@@ -208,23 +283,74 @@ and `Refresh`.
 | `storage` | low | per-project config/status and `run id → project` |
 | `events` | low | Run/Debug/terminal completion, periodic refresh |
 | `process:java` | high | start the server, `:shutdown`, direct `java` |
-| `process:curl` | high | download the distribution |
-| `process:unzip` | high | extract the distribution |
+| `process:curl` | high | download the distribution (skipped when a local ZIP is used) |
+| `process:unzip` | high | extract the distribution, including local ZIPs |
 | `net:api.github.com` | medium (optional) | live release catalogue |
 | `process:tail` | high (optional) | native `tail -f` tabs and logs > 16 MiB |
 | `clipboard` | medium (optional) | copy bound/native SQL |
+| `project.write` | high (optional) | export `.run/WildFly.run.xml` to IntelliJ |
 
 Instance files and directories live under `host::fs::plugin_dir()`, which needs
-no `fs.read`/`fs.write`: nothing is written inside the user's project (apart
-from reading the artifact to deploy).
+no `fs.read`/`fs.write`. The only file the plugin writes inside the project is
+`.run/WildFly.run.xml` during an explicit export (and only after confirmation
+when it already exists). Nothing else in the user's project is modified.
 
 ## Machine requirements
 
 - **Java** on `PATH` (the server is started directly by `java`, without a
-  shell), plus `curl` and `unzip` for installation.
+  shell), plus `curl` and `unzip` for installation. With a local ZIP, `curl`
+  is never invoked.
 - `java`, `curl` and `unzip` are *pinned* by the IDE when the capability is
   granted; if they are missing then, grant the capability again after
   installing them.
+- `unzip -d` creates only the leaf directory: the per-project folder therefore
+  lives directly under `host::fs::plugin_dir()` (which always exists). Do not
+  reintroduce an intermediate directory without creating it first.
+
+## Troubleshooting
+
+### "Started (with errors)" / `WFLYSRV0026`
+
+`WFLYSRV0025` is a clean boot; `WFLYSRV0026` means the server **did start** but
+some services failed. The plugin recognises both, sets the status to
+**Running**, stores a boot warning (shown in the overview and the status line)
+and sends one warning notification. Previously only `0025` was handled, so a
+boot with errors stayed `Starting` forever and looked like the server never
+came up.
+
+### WildFly 42 + Infinispan `No marshaller registered for Protobuf type`
+
+On a fresh `standalone.xml`, WildFly 42.0.0.Final can log:
+
+```
+WFLYCTL0013: Operation ("add") failed - address: ([("subsystem" => "infinispan"), ("cache-container" => "web")])
+java.lang.IllegalArgumentException: No marshaller registered for Protobuf type java.util.LinkedHashMap
+... 2 services failed ... WFLYSRV0026: WildFly 42.0.0.Final started (with errors)
+```
+
+This is an upstream Infinispan/Protostream regression in the `web`/`ejb`
+clustering cache containers — **not** the plugin: the only change this plugin
+makes to `standalone.xml` is adding the `OPENIDEA_QUERIES` logging handler and
+three Hibernate loggers (verifiable with a diff against the ZIP). The server
+still starts, the management interface listens and a local `.war` is deployed
+(`WFLYSRV0010` / `WFLYUT0021`).
+
+Options, in order of preference:
+
+1. **Ignore it** for local development: the failed services are distributed
+   session/SFSB caches, irrelevant to a single-node test WAR.
+2. Use a different WildFly release from the **Versions** view (e.g.
+   `41.0.1.Final` or `37.0.1.Final`) and install again.
+3. Align `JAVA_HOME` with the JDK on `PATH` — a `JAVA_HOME` pointing at a
+   different JDK (or at a `bin` directory) than the `java` the plugin launches
+   can produce confusing marshalling behaviour.
+
+### Errors view rows overlapping
+
+`ListItem` renders `label` and `detail` on the same row. Long stack-trace
+messages plus a three-part detail used to wrap into each other. Labels are now
+clipped to 100 characters on one line and the detail is just
+`line N · HH:MM:SS`.
 
 ## Known limitations
 
@@ -235,6 +361,7 @@ from reading the artifact to deploy).
 - JPQL → SQL conversion is heuristic (no JPA metadata).
 - IntelliJ import covers only `JBossConfiguration` and startup options; domain
   configurations, credentials and the IDEA installation path are not reused.
+  Export needs the optional `project.write` grant and writes one shared file.
 - `queries.log` depends on the handler in `standalone.xml`; applications using
   another appender may write to `server.log` (automatic fallback).
 - Logs above 16 MiB need `process:tail` for complete reading.
@@ -247,9 +374,10 @@ settings.schema.json     global settings
 locales/pt-BR.json       English source -> Portuguese translation
 icon.svg / icon-dark.svg horizontal official logo (light / dark)
 icon-sidebar.svg         square bird sidebar icon
+samples/queries.log      Hibernate query fixture, used only by the parser tests
 src/lib.rs               Plugin, Views, LaunchConfigurations, handle_events
-src/idea.rs              IntelliJ JBoss/WildFly configuration import
-src/config.rs            per-project state, paths, java argv, ports, status
+src/idea.rs              IntelliJ import/export, .idea/artifacts discovery
+src/config.rs            per-project state, paths, java argv, ports, profiles, status
 src/versions.rs          catalogue, GitHub releases, download/extract, queries.log
 src/logs.rs              log parser, filters, incremental tail, errors, deploy
 src/queries.rs           Hibernate queries, binding, JPQL -> SQL
@@ -257,8 +385,12 @@ src/i18n.rs              language setting and catalog lookup
 src/page.html            sandboxed log UI (filters, queries, actions)
 ```
 
-All parsing logic is pure and covered by `cargo test` (53 tests); host
-integrations are exercised against `MockHost`.
+All parsing logic is pure and covered by `cargo test` (80 tests); host
+integrations are exercised against `MockHost`. There are regression tests for
+"a successful `unzip` that produces no WildFly layout must fail loudly", for
+"a failed view deploy must show an error notification", for selecting a WAR
+vs an EAR in a multi-artifact project, for compact error rows and for
+`WFLYSRV0026` being reported as Running with a warning.
 
 ## Language
 

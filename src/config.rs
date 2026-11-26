@@ -12,6 +12,19 @@ const STATE_PREFIX: &str = "wildfly:state:";
 pub const RUN_PREFIX: &str = "wildfly:run:";
 
 pub const DEFAULT_VERSION: &str = "37.0.1.Final";
+pub const DEFAULT_SERVER_CONFIG: &str = "standalone.xml";
+
+/// Standard WildFly standalone profiles, offered when the distribution is not
+/// installed yet (their exact set varies a little between versions).
+pub const STANDARD_CONFIGS: &[&str] = &[
+    "standalone.xml",
+    "standalone-ha.xml",
+    "standalone-full.xml",
+    "standalone-full-ha.xml",
+    "standalone-microprofile.xml",
+    "standalone-minimalistic.xml",
+    "standalone-load-balancer.xml",
+];
 
 /// A JVM startup configuration, kept per project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +49,8 @@ pub struct Config {
     pub java_opts: String,
     /// Extra arguments passed to `org.jboss.as.standalone`.
     pub server_args: String,
+    /// Which `standalone*.xml` profile from `standalone/configuration/` to boot.
+    pub server_config: String,
 }
 
 impl Config {
@@ -55,6 +70,7 @@ impl Config {
             gc: "g1".into(),
             java_opts: String::new(),
             server_args: String::new(),
+            server_config: DEFAULT_SERVER_CONFIG.into(),
         }
     }
 
@@ -131,12 +147,21 @@ pub struct State {
     /// Whether an IntelliJ `.idea`/`.run` configuration was already imported,
     /// so the one-time offer is not repeated.
     pub idea_imported: bool,
+    /// Artifact names discovered in `.idea/artifacts/*.xml` and in the imported
+    /// run configuration; used as candidates by the deploy command.
+    pub artifact_candidates: Vec<String>,
+    /// ZIP on this machine chosen by "Install from local ZIP"; reused by the
+    /// normal Install command so it does not download again.
+    pub local_zip: Option<String>,
+    /// `WFLYSRV0026` ("started with errors") boot summary: the server IS up,
+    /// but some services failed. Cleared on the next (clean) boot or stop.
+    pub boot_warning: Option<String>,
 }
 
 /// Files of one project's private WildFly installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
-    /// `<plugin_dir>/instances/<key>`
+    /// `<plugin_dir>/<key>` (parent is the plugin data dir, which exists)
     pub project_dir: String,
     /// `<project_dir>/wildfly-<version>`
     pub home: String,
@@ -212,7 +237,10 @@ pub fn default_version() -> String {
 
 pub fn paths(root: &str, config: &Config) -> Result<Paths, Error> {
     let plugin_dir = host::fs::plugin_dir()?;
-    let project_dir = join(&join(&plugin_dir, "instances"), &project_key(root));
+    // `unzip -d <dir>` only creates `<dir>` itself: its parent must already
+    // exist. `plugin_dir` is the parent here, so keep the per-project folder
+    // one level below it (no `instances/` mid-level to create first).
+    let project_dir = join(&plugin_dir, &project_key(root));
     let home = join(&project_dir, &format!("wildfly-{}", config.version));
     let standalone = join(&home, "standalone");
     let log_dir = join(&standalone, "log");
@@ -235,6 +263,45 @@ pub fn paths(root: &str, config: &Config) -> Result<Paths, Error> {
         standalone_script: join(&join(&home, "bin"), script),
         zip: join(&plugin_dir, &format!("wildfly-{}.zip", config.version)),
     })
+}
+
+/// Absolute path of the selected `standalone*.xml` in this project's install.
+pub fn server_config_path(paths: &Paths, config: &Config) -> String {
+    let name = config.server_config.trim();
+    let name = if name.is_empty() {
+        DEFAULT_SERVER_CONFIG
+    } else {
+        name
+    };
+    join(&paths.configuration, name)
+}
+
+/// The `standalone*.xml` profiles available in the installed distribution,
+/// falling back to the standard list before the download. The currently
+/// selected profile is always included (it may be a custom file).
+pub fn available_server_configs(paths: &Paths, current: &str) -> Vec<String> {
+    let mut names: Vec<String> = host::fs::read_dir(&paths.configuration)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|e| e.name)
+                .filter(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.starts_with("standalone") && lower.ends_with(".xml")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if names.is_empty() {
+        names = STANDARD_CONFIGS.iter().map(|s| (*s).to_owned()).collect();
+    }
+    let current = current.trim();
+    if !current.is_empty() && !names.iter().any(|n| n == current) {
+        names.push(current.to_owned());
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn state_key(root: &str) -> String {
@@ -350,7 +417,20 @@ pub fn java_args(config: &Config, paths: &Paths, debug: bool, windows: bool) -> 
     args.push("org.jboss.as.standalone".into());
     args.push("-b".into());
     args.push(config.bind_address.clone());
-    args.extend(shell_words(&config.server_args));
+    let server_args = shell_words(&config.server_args);
+    let has_profile = server_args
+        .iter()
+        .any(|a| a == "-c" || a == "--server-config" || a.starts_with("--server-config="));
+    args.extend(server_args);
+    if !has_profile {
+        let name = config.server_config.trim();
+        args.push("-c".into());
+        args.push(if name.is_empty() {
+            DEFAULT_SERVER_CONFIG.into()
+        } else {
+            name.into()
+        });
+    }
     args
 }
 
@@ -488,6 +568,23 @@ mod tests {
             ["-Da=b", "-Dc=two words", "-Dd=x y"]
         );
         assert!(shell_words("   ").is_empty());
+    }
+
+    #[test]
+    fn the_extraction_target_parent_is_the_plugin_dir() {
+        // Regression: `unzip -d` cannot create parent directories. The
+        // per-project folder must sit directly under the (existing) plugin dir.
+        let _host = openidea_plugin::mock::MockHost::install();
+        let paths = paths("/proj", &Config::for_root("/proj")).unwrap();
+        let dir = host::fs::plugin_dir().unwrap();
+        assert_eq!(
+            paths.project_dir.rsplit_once('/').map(|(p, _)| p),
+            Some(dir.as_str())
+        );
+        assert_eq!(
+            host::fs::stat(&dir).unwrap().kind,
+            openidea_plugin::FileKind::Directory
+        );
     }
 
     #[test]

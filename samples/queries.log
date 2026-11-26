@@ -1,0 +1,33 @@
+# wildfly-teste — sample Hibernate queries for the OpenIDEA WildFly plugin.
+# Load with: ./load-queries.sh (copies this file to standalone/log/queries.log)
+# Cases: Hibernate 6 (WildFly log header), Hibernate 5 (Hibernate: prefix),
+#        JPQL -> native conversion, named/positional binds, nulls and quoting.
+
+2026-11-26 12:10:00,001 DEBUG [org.hibernate.SQL] (default task-1) select u1_0.id,u1_0.name,u1_0.email from users u1_0 where u1_0.name=? and u1_0.active=?
+2026-11-26 12:10:00,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (1: VARCHAR) <- [bruno]
+2026-11-26 12:10:00,003 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (2: BOOLEAN) <- [true]
+
+2026-11-26 12:10:00,010 DEBUG [org.hibernate.SQL] (default task-1) insert into users (name,age,email) values (?,?,?)
+2026-11-26 12:10:00,011 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (1: VARCHAR) <- [O'Brien]
+2026-11-26 12:10:00,012 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (2: INTEGER) <- [30]
+2026-11-26 12:10:00,013 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (3: VARCHAR) <- [null]
+
+Hibernate: update users set name=? where id=?
+binding parameter [1] as [VARCHAR] - [Maria Souza]
+binding parameter [2] as [BIGINT] - [42]
+
+Hibernate: delete from users where id=?
+binding parameter [1] as [BIGINT] - [42]
+
+2026-11-26 12:10:01,001 DEBUG [org.hibernate.SQL] (default task-2) select u from User u where u.name = :name and u.age > :age
+2026-11-26 12:10:01,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-2) binding parameter (:name: VARCHAR) <- [bruno]
+2026-11-26 12:10:01,003 TRACE [org.hibernate.orm.jdbc.bind] (default task-2) binding parameter (:age: INTEGER) <- [18]
+
+2026-11-26 12:10:02,001 DEBUG [org.hibernate.SQL] (default task-3) select u.id, u.firstName, u.lastName from User u join u.orders o where u.createdAt > ?1
+2026-11-26 12:10:02,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-3) binding parameter (1: TIMESTAMP) <- [2026-11-26 12:00:00]
+
+2026-11-26 12:10:03,001 DEBUG [org.hibernate.SQL] (default task-4) select new com.acme.UserDto(u.id, u.name) from User u where u.active = ?
+2026-11-26 12:10:03,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-4) binding parameter (1: BOOLEAN) <- [false]
+
+2026-11-26 12:10:04,001 DEBUG [org.hibernate.SQL] (default task-5) from User u where u.status = ?1
+2026-11-26 12:10:04,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-5) binding parameter (1: VARCHAR) <- [ACTIVE]
