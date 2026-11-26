@@ -222,5 +222,9 @@
   "the server is running; these services failed at boot": "o servidor está rodando; estes serviços falharam no boot",
   "Server profile: {name}": "Perfil do servidor: {name}",
   "Back to overview": "Voltar à visão geral",
-  "Configuration is also available in its own tab. Changes are saved per project.": "A configuração também está na aba própria. As alterações são salvas por projeto."
+  "Configuration is also available in its own tab. Changes are saved per project.": "A configuração também está na aba própria. As alterações são salvas por projeto.",
+  "Refusing to replace the server profile: {error}": "Recusando substituir o perfil do servidor: {error}",
+  "duplicate logger category {category}": "categoria de log {category} duplicada",
+  "expected one logger for {category}, found {count}": "esperado um logger para {category}, encontrados {count}",
+  "logger {category} was not configured correctly": "logger {category} não foi configurado corretamente"
 }

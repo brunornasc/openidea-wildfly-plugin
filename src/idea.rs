@@ -351,6 +351,12 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
                 .join(" ")
         });
     let mut java_opts = Vec::new();
+    // `-Djboss.http.port` / `-Djboss.management.http.port` are *base* ports:
+    // export() writes them as effective-port minus offset, and launch applies
+    // the offset again. Collect them here and normalise once, after the whole
+    // VM string (which may declare the offset later) has been read.
+    let mut base_http: Option<u16> = None;
+    let mut base_management: Option<u16> = None;
     for token in config::shell_words(&vm) {
         if let Some(value) = token_value(&token, "-Xms") {
             config.xms = value.clone();
@@ -380,16 +386,11 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
             }
         } else if let Some(value) = token_value(&token, "-Djboss.http.port=") {
             if let Ok(port) = value.parse::<u16>() {
-                config.http_port = port;
-                found.push(i18n::tf("HTTP port {port}", &[("port", &port.to_string())]));
+                base_http = Some(port);
             }
         } else if let Some(value) = token_value(&token, "-Djboss.management.http.port=") {
             if let Ok(port) = value.parse::<u16>() {
-                config.management_port = port;
-                found.push(i18n::tf(
-                    "management port {port}",
-                    &[("port", &port.to_string())],
-                ));
+                base_management = Some(port);
             }
         } else if token.contains("jdwp") {
             if let Some(port) = last_digits(&token) {
@@ -443,14 +444,27 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
         }
     }
 
+    // Normalise imported base ports to effective ports exactly once.
+    if let Some(base) = base_http {
+        config.http_port = base.saturating_add(config.port_offset);
+        found.push(i18n::tf(
+            "HTTP port {port}",
+            &[("port", &config.http_port.to_string())],
+        ));
+    }
+    if let Some(base) = base_management {
+        config.management_port = base.saturating_add(config.port_offset);
+        found.push(i18n::tf(
+            "management port {port}",
+            &[("port", &config.management_port.to_string())],
+        ));
+    }
     // Rebase the ports that were not explicitly overridden.
     let derived = Config::for_root(root);
-    if config.http_port == derived.http_port && config.port_offset != derived.port_offset {
+    if base_http.is_none() && config.port_offset != derived.port_offset {
         config.http_port = 8080 + config.port_offset;
     }
-    if config.management_port == derived.management_port
-        && config.port_offset != derived.port_offset
-    {
+    if base_management.is_none() && config.port_offset != derived.port_offset {
         config.management_port = 9990 + config.port_offset;
     }
     if config.debug_port == derived.debug_port && config.port_offset != derived.port_offset {
@@ -892,6 +906,12 @@ mod tests {
         let mut state = config::load("/proj");
         state.config.version = "37.0.1.Final".into();
         state.config.xmx = "2048m".into();
+        state.config.port_offset = 100;
+        state
+            .config
+            .rebase_ports(&config::Config::for_root("/proj"));
+        state.config.http_port = 8180;
+        state.config.management_port = 10090;
         state.config.server_config = "standalone-full.xml".into();
         state.config.server_args = "-b 127.0.0.1".into();
         state.artifact = Some("app.war".into());
@@ -910,9 +930,57 @@ mod tests {
         let back = map("/proj", &path, configs[0]);
         assert_eq!(back.config.xmx, "2048m");
         assert_eq!(back.config.version, "37.0.1.Final");
+        assert_eq!(back.config.port_offset, 100);
+        assert_eq!(
+            back.config.http_port, 8180,
+            "export writes base 8080; import must add the offset once"
+        );
+        assert_eq!(
+            back.config.management_port, 10090,
+            "export writes base 9990; import must add the offset once"
+        );
         assert_eq!(back.config.server_config, "standalone-full.xml");
         assert_eq!(back.config.server_args, "-b 127.0.0.1");
         assert_eq!(back.artifact.as_deref(), Some("app.war"));
+    }
+
+    #[test]
+    fn imported_base_ports_get_the_offset_added_once() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        // Ports appear *before* the offset: the result must not depend on
+        // token order.
+        let xml = r##"<component name="ProjectRunConfigurationManager">
+          <configuration name="WF" type="JBossConfiguration">
+            <option name="VM_PARAMETERS" value="-Djboss.http.port=8080 -Djboss.management.http.port=9990 -Djboss.socket.binding.port-offset=100" />
+          </configuration>
+        </component>"##;
+        let doc = parse(xml);
+        let mut configs = Vec::new();
+        configurations(&doc, &mut configs);
+        let import = map("/proj", ".run/WF.run.xml", configs[0]);
+        assert_eq!(import.config.port_offset, 100);
+        assert_eq!(import.config.http_port, 8180);
+        assert_eq!(import.config.management_port, 10090);
+    }
+
+    #[test]
+    fn offset_zero_round_trips_without_changing_ports() {
+        let (_host, project) = mock_project();
+        let mut state = config::load("/proj");
+        state.config.port_offset = 0;
+        state
+            .config
+            .rebase_ports(&config::Config::for_root("/proj"));
+        state.config.http_port = 8080;
+        state.config.management_port = 9990;
+        let path = export(&project, "/proj", &state).unwrap();
+        let text = project.read_file(&path).unwrap();
+        let doc = parse(&text);
+        let mut configs = Vec::new();
+        configurations(&doc, &mut configs);
+        let back = map("/proj", &path, configs[0]);
+        assert_eq!(back.config.http_port, 8080);
+        assert_eq!(back.config.management_port, 9990);
     }
 
     #[test]

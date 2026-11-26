@@ -356,12 +356,67 @@ pub fn install_local(
 /// project's `standalone.xml`. Without it WildFly writes no `queries.log` at
 /// all; the plugin falls back to `server.log`, but this makes the dedicated
 /// log work out of the box. Idempotent.
+const QUERIES_HANDLER: &str = "OPENIDEA_QUERIES";
+
+const QUERIES_HANDLER_XML: &str = concat!(
+    "<periodic-rotating-file-handler name=\"OPENIDEA_QUERIES\" autoflush=\"true\">\n",
+    "  <formatter><pattern-formatter pattern=\"%d{yyyy-MM-dd HH:mm:ss,SSS} %-5p [%c] (%t) %s%e%n\"/></formatter>\n",
+    "  <file relative-to=\"jboss.server.log.dir\" path=\"queries.log\"/>\n",
+    "  <suffix value=\".yyyy-MM-dd\"/>\n",
+    "  <append value=\"true\"/>\n",
+    "</periodic-rotating-file-handler>\n",
+);
+
+/// Categories Hibernate logs SQL and parameter values under.
+const QUERY_LOGGERS: [(&str, &str); 3] = [
+    ("org.hibernate.SQL", "DEBUG"),
+    ("org.hibernate.orm.jdbc.bind", "TRACE"),
+    ("org.hibernate.type.descriptor.sql", "TRACE"),
+];
+
+/// Adds the `queries.log` handler and logger categories to a server profile.
+///
+/// Existing `<logger category="...">` declarations are **updated in place**,
+/// never duplicated: WildFly refuses to boot with two loggers of the same
+/// category (`WFLYCTL0073`). Unrelated attributes and handlers are preserved,
+/// and the profile is validated before it is replaced on disk.
 pub fn enable_queries_log(paths: &Paths, server: &config::Config) -> Result<(), Error> {
     let config_path = config::server_config_path(paths, server);
     let xml = host::fs::read_file(&config_path)?;
-    if xml.contains("name=\"OPENIDEA_QUERIES\"") {
-        return Ok(());
+    let (from, to) = logging_subsystem(&xml)?;
+    let mut section = xml[from..to].to_owned();
+
+    if !has_queries_handler(&section) {
+        let at = root_logger_at(&section)?;
+        section.insert_str(at, QUERIES_HANDLER_XML);
     }
+
+    for (category, level) in QUERY_LOGGERS {
+        let spans = logger_spans(&section, category);
+        if spans.is_empty() {
+            let at = root_logger_at(&section)?;
+            section.insert_str(at, &new_logger(category, level));
+            continue;
+        }
+        // Repair a profile already broken by an earlier version: keep the
+        // first declaration and remove the duplicates before updating it.
+        for (start, end) in spans.iter().skip(1).rev() {
+            section.replace_range(*start..*end, "");
+        }
+        let (start, end) = spans[0];
+        let updated = update_logger(&section[start..end], level);
+        section.replace_range(start..end, &updated);
+    }
+
+    let mut patched = String::with_capacity(xml.len() + section.len() + 512);
+    patched.push_str(&xml[..from]);
+    patched.push_str(&section);
+    patched.push_str(&xml[to..]);
+    validate_profile(&patched, &section)?;
+    host::fs::write_file(&config_path, &patched)
+}
+
+fn logging_subsystem(xml: &str) -> Result<(usize, usize), Error> {
     let Some(start) = xml.find("urn:jboss:domain:logging:") else {
         return Err(Error::Invalid(i18n::t(
             "logging subsystem not found in standalone.xml",
@@ -370,35 +425,178 @@ pub fn enable_queries_log(paths: &Paths, server: &config::Config) -> Result<(), 
     let Some(end_rel) = xml[start..].find("</subsystem>") else {
         return Err(Error::Invalid(i18n::t("</subsystem> of logging not found")));
     };
-    let section_end = start + end_rel;
-    let Some(root_rel) = xml[start..section_end].find("<root-logger") else {
-        return Err(Error::Invalid(i18n::t(
-            "<root-logger> not found in standalone.xml",
-        )));
+    Ok((start, start + end_rel + "</subsystem>".len()))
+}
+
+fn root_logger_at(section: &str) -> Result<usize, Error> {
+    section
+        .find("<root-logger")
+        .ok_or_else(|| Error::Invalid(i18n::t("<root-logger> not found in standalone.xml")))
+}
+
+fn has_queries_handler(xml: &str) -> bool {
+    xml.contains("name=\"OPENIDEA_QUERIES\"") || xml.contains("name='OPENIDEA_QUERIES'")
+}
+
+fn attr_value(tag: &str, key: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pattern = format!("{key}={quote}");
+        if let Some(pos) = tag.find(&pattern) {
+            let from = pos + pattern.len();
+            let end = tag[from..].find(quote)? + from;
+            return Some(tag[from..end].to_owned());
+        }
+    }
+    None
+}
+
+/// Byte ranges of every `<logger>` in `section` whose `category` matches.
+fn logger_spans(section: &str, category: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = section[from..].find("<logger") {
+        let start = from + rel;
+        let Some(gt_rel) = section[start..].find('>') else {
+            break;
+        };
+        let open_end = start + gt_rel + 1;
+        let opening = &section[start..open_end];
+        if attr_value(opening, "category").as_deref() == Some(category) {
+            let end = if opening.trim_end().ends_with("/>") {
+                open_end
+            } else if let Some(close) = section[open_end..].find("</logger>") {
+                open_end + close + "</logger>".len()
+            } else {
+                break;
+            };
+            out.push((start, end));
+            from = end;
+        } else {
+            from = open_end;
+        }
+    }
+    out
+}
+
+fn new_logger(category: &str, level: &str) -> String {
+    format!(
+        "<logger category=\"{category}\" use-parent-handlers=\"false\">\n  <level name=\"{level}\"/><handlers><handler name=\"{QUERIES_HANDLER}\"/></handlers>\n</logger>\n"
+    )
+}
+
+fn element_span(text: &str, tag: &str) -> Option<(usize, usize)> {
+    let open = format!("<{tag}");
+    let (start, _) = text.match_indices(&open).find(|(i, _)| {
+        let rest = &text[i + open.len()..];
+        rest.starts_with(char::is_whitespace) || rest.starts_with('>') || rest.starts_with("/>")
+    })?;
+    let gt = start + text[start..].find('>')? + 1;
+    if text[start..gt].trim_end().ends_with("/>") {
+        return Some((start, gt));
+    }
+    let close = format!("</{tag}>");
+    let end = gt + text[gt..].find(&close)? + close.len();
+    Some((start, end))
+}
+
+/// Updates one logger in place, preserving attributes, other handlers and
+/// everything else the user configured. Idempotent: applying it twice yields
+/// the exact same XML.
+fn update_logger(original: &str, level: &str) -> String {
+    let trimmed = original.trim_end();
+    if trimmed.ends_with("/>") {
+        let open = trimmed[..trimmed.len() - 2].trim_end();
+        return format!(
+            "{open}>\n  <level name=\"{level}\"/>\n  <handlers><handler name=\"{QUERIES_HANDLER}\"/></handlers>\n</logger>"
+        );
+    }
+    let Some(gt) = original.find('>') else {
+        return original.to_owned();
     };
-    let at = start + root_rel;
-    let handler = concat!(
-        "<periodic-rotating-file-handler name=\"OPENIDEA_QUERIES\" autoflush=\"true\">\n",
-        "  <formatter><pattern-formatter pattern=\"%d{yyyy-MM-dd HH:mm:ss,SSS} %-5p [%c] (%t) %s%e%n\"/></formatter>\n",
-        "  <file relative-to=\"jboss.server.log.dir\" path=\"queries.log\"/>\n",
-        "  <suffix value=\".yyyy-MM-dd\"/>\n",
-        "  <append value=\"true\"/>\n",
-        "</periodic-rotating-file-handler>\n",
-        "<logger category=\"org.hibernate.SQL\" use-parent-handlers=\"false\">\n",
-        "  <level name=\"DEBUG\"/><handlers><handler name=\"OPENIDEA_QUERIES\"/></handlers>\n",
-        "</logger>\n",
-        "<logger category=\"org.hibernate.orm.jdbc.bind\" use-parent-handlers=\"false\">\n",
-        "  <level name=\"TRACE\"/><handlers><handler name=\"OPENIDEA_QUERIES\"/></handlers>\n",
-        "</logger>\n",
-        "<logger category=\"org.hibernate.type.descriptor.sql\" use-parent-handlers=\"false\">\n",
-        "  <level name=\"TRACE\"/><handlers><handler name=\"OPENIDEA_QUERIES\"/></handlers>\n",
-        "</logger>\n",
-    );
-    let mut patched = String::with_capacity(xml.len() + handler.len());
-    patched.push_str(&xml[..at]);
-    patched.push_str(handler);
-    patched.push_str(&xml[at..]);
-    host::fs::write_file(&config_path, &patched)
+    let Some(close_rel) = original.rfind("</logger>") else {
+        return original.to_owned();
+    };
+    let mut body = original[gt + 1..close_rel].to_owned();
+    if let Some((start, end)) = element_span(&body, "level") {
+        body.replace_range(start..end, &format!("<level name=\"{level}\"/>"));
+    } else {
+        body.insert_str(0, &format!("\n  <level name=\"{level}\"/>"));
+    }
+    match element_span(&body, "handlers") {
+        Some((start, end)) => {
+            if has_queries_handler(&body[start..end]) {
+                // Already wired up: leave the existing handler list alone.
+            } else if body[start..end].trim_end().ends_with("/>") {
+                body.replace_range(
+                    start..end,
+                    &format!("<handlers><handler name=\"{QUERIES_HANDLER}\"/></handlers>"),
+                );
+            } else {
+                let at = end - "</handlers>".len();
+                body.insert_str(at, &format!("<handler name=\"{QUERIES_HANDLER}\"/>"));
+            }
+        }
+        None => body.push_str(&format!(
+            "\n  <handlers><handler name=\"{QUERIES_HANDLER}\"/></handlers>\n"
+        )),
+    }
+    format!("{}{}{}", &original[..=gt], body, &original[close_rel..])
+}
+
+/// Reject a patch that would produce malformed XML or duplicate categories.
+/// Called **before** the profile is replaced, so a bad patch cannot leave an
+/// unbootable server behind.
+fn validate_profile(xml: &str, logging: &str) -> Result<(), Error> {
+    let invalid = |error: String| {
+        Error::Invalid(i18n::tf(
+            "Refusing to replace the server profile: {error}",
+            &[("error", &error)],
+        ))
+    };
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().check_end_names = true;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(invalid(error.to_string())),
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut from = 0;
+    while let Some(rel) = logging[from..].find("<logger") {
+        let start = from + rel;
+        let Some(gt_rel) = logging[start..].find('>') else {
+            break;
+        };
+        let open_end = start + gt_rel + 1;
+        if let Some(category) = attr_value(&logging[start..open_end], "category") {
+            if !seen.insert(category.clone()) {
+                return Err(invalid(i18n::tf(
+                    "duplicate logger category {category}",
+                    &[("category", &category)],
+                )));
+            }
+        }
+        from = open_end;
+    }
+    for (category, level) in QUERY_LOGGERS {
+        let spans = logger_spans(logging, category);
+        if spans.len() != 1 {
+            return Err(invalid(i18n::tf(
+                "expected one logger for {category}, found {count}",
+                &[("category", category), ("count", &spans.len().to_string())],
+            )));
+        }
+        let logger = &logging[spans[0].0..spans[0].1];
+        if !logger.contains(&format!("level name=\"{level}\"")) || !has_queries_handler(logger) {
+            return Err(invalid(i18n::tf(
+                "logger {category} was not configured correctly",
+                &[("category", category)],
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check(out: openidea_plugin::ProcessOutput, program: &str) -> Result<(), Error> {
@@ -486,6 +684,74 @@ mod tests {
             1
         );
         assert_eq!(twice, patched);
+    }
+
+    #[test]
+    fn an_existing_logger_is_updated_in_place_and_preserved() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let server = config::Config::for_root("/proj");
+        let paths = config::paths("/proj", &server).unwrap();
+        let path = config::server_config_path(&paths, &server);
+        let xml = concat!(
+            "<server><profile><subsystem xmlns=\"urn:jboss:domain:logging:8.0\">",
+            "<console-handler name=\"CONSOLE\"/>",
+            "<logger category=\"org.hibernate.SQL\" use-parent-handlers=\"true\">",
+            "<level name=\"INFO\"/><handlers><handler name=\"CONSOLE\"/></handlers>",
+            "</logger>",
+            "<root-logger><level name=\"INFO\"/></root-logger>",
+            "</subsystem></profile></server>"
+        );
+        host.add_external_file(&path, xml);
+        enable_queries_log(&paths, &server).unwrap();
+        let patched = host::fs::read_file(&path).unwrap();
+        assert_eq!(
+            logger_spans(&patched, "org.hibernate.SQL").len(),
+            1,
+            "a duplicate category would make WildFly fail with WFLYCTL0073"
+        );
+        assert!(patched.contains("use-parent-handlers=\"true\""));
+        assert!(patched.contains("<handler name=\"CONSOLE\"/>"));
+        assert!(patched.contains("<handler name=\"OPENIDEA_QUERIES\"/>"));
+        let span = logger_spans(&patched, "org.hibernate.SQL")[0];
+        assert!(patched[span.0..span.1].contains("level name=\"DEBUG\""));
+        enable_queries_log(&paths, &server).unwrap();
+        assert_eq!(host::fs::read_file(&path).unwrap(), patched);
+    }
+
+    #[test]
+    fn duplicate_logger_declarations_are_repaired() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let server = config::Config::for_root("/proj");
+        let paths = config::paths("/proj", &server).unwrap();
+        let path = config::server_config_path(&paths, &server);
+        let xml = concat!(
+            "<server><profile><subsystem xmlns=\"urn:jboss:domain:logging:8.0\">",
+            "<logger category=\"org.hibernate.SQL\"><level name=\"INFO\"/></logger>",
+            "<logger category=\"org.hibernate.SQL\"><level name=\"TRACE\"/></logger>",
+            "<root-logger><level name=\"INFO\"/></root-logger>",
+            "</subsystem></profile></server>"
+        );
+        host.add_external_file(&path, xml);
+        enable_queries_log(&paths, &server).unwrap();
+        let patched = host::fs::read_file(&path).unwrap();
+        for (category, _) in QUERY_LOGGERS {
+            assert_eq!(logger_spans(&patched, category).len(), 1, "{category}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_profile_is_not_replaced() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let server = config::Config::for_root("/proj");
+        let paths = config::paths("/proj", &server).unwrap();
+        let path = config::server_config_path(&paths, &server);
+        let xml = concat!(
+            "<server><profile><subsystem xmlns=\"urn:jboss:domain:logging:8.0\">",
+            "<root-logger><level name=\"INFO\"/></subsystem></profile></server>"
+        );
+        host.add_external_file(&path, xml);
+        assert!(enable_queries_log(&paths, &server).is_err());
+        assert_eq!(host::fs::read_file(&path).unwrap(), xml);
     }
 
     #[test]

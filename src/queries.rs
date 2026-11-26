@@ -34,35 +34,192 @@ pub struct NativeQuery {
 
 /// Recognises the SQL/HQL lines Hibernate writes, in the several formats used
 /// by WildFly's bundled Hibernate versions.
+///
+/// Hibernate 6's `BasicFormatterImpl` logs one statement across several
+/// physical log lines (`select`, `    u.id,`, `from`, `    users u`, ...). Each
+/// line carries its own WildFly header, so collecting only lines that start
+/// with a SQL keyword would split the statement and lose its binds. Here the
+/// complete log event is gathered first, including continuation lines.
 pub fn parse_queries(text: &str) -> Vec<Query> {
     let mut queries: Vec<Query> = Vec::new();
     let mut current: Option<Query> = None;
+    let mut binds_seen = false;
     for (i, raw) in text.lines().enumerate() {
         let clean = clean_line(raw);
-        if let Some(sql) = sql_line(&clean) {
+        if let Some(bind) = bind_line(&clean) {
+            if let Some(query) = current.as_mut() {
+                query.binds.push(bind);
+                binds_seen = true;
+            }
+            continue;
+        }
+        let from_sql_logger = is_sql_log_line(raw);
+        let starts = sql_start(&clean);
+        // `from User u ...` alone is a valid JPQL query, but inside a
+        // formatted statement `from` is just another continuation line.
+        let clause = sql_clause(&clean);
+        if starts || (clause && (current.is_none() || binds_seen)) {
             if let Some(query) = current.take() {
                 queries.push(query);
             }
+            binds_seen = false;
             current = Some(Query {
                 id: queries.len(),
-                sql,
+                sql: clean,
                 binds: Vec::new(),
                 line: i + 1,
                 ..Query::default()
             });
-        } else if let Some(bind) = bind_line(&clean) {
-            if let Some(query) = current.as_mut() {
-                query.binds.push(bind);
-            }
+        } else if current.is_some()
+            && !binds_seen
+            && continuation_line(raw, &clean, from_sql_logger, clause)
+        {
+            let query = current.as_mut().expect("checked");
+            query.sql.push(' ');
+            query.sql.push_str(&clean);
+        } else if current.is_some() {
+            // An unrelated line ends the statement; the current line is
+            // discarded rather than appended to the wrong query.
+            queries.extend(current.take());
+            binds_seen = false;
         }
     }
-    if let Some(query) = current {
-        queries.push(query);
-    }
+    queries.extend(current);
     for query in &mut queries {
         query.jpql = is_jpql(&query.sql);
     }
     queries
+}
+
+/// Whether this physical log line belongs to Hibernate's SQL logger. The
+/// header is stripped by `clean_line`, so check the raw line as well.
+fn is_sql_log_line(raw: &str) -> bool {
+    let line = raw.trim_start();
+    line.contains("org.hibernate.SQL") || line.starts_with("Hibernate:")
+}
+
+fn starts_keyword(lower: &str, keyword: &str) -> bool {
+    lower
+        .strip_prefix(keyword)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// A keyword that can begin a whole statement (bare `select` is how formatted
+/// SQL starts, so the trailing space is optional here).
+fn sql_start(clean: &str) -> bool {
+    let lower = clean.trim().to_ascii_lowercase();
+    [
+        "select", "insert", "update", "delete", "with", "merge", "call", "create", "alter", "drop",
+        "truncate",
+    ]
+    .iter()
+    .any(|k| starts_keyword(&lower, k))
+}
+
+/// Mid-statement clauses. `from` also starts a standalone JPQL query, handled
+/// by `parse_queries` when no statement is open.
+fn sql_clause(clean: &str) -> bool {
+    let lower = clean.trim().to_ascii_lowercase();
+    [
+        "from",
+        "where",
+        "join",
+        "inner",
+        "left",
+        "right",
+        "outer",
+        "cross",
+        "full",
+        "on",
+        "and",
+        "or",
+        "order",
+        "group",
+        "having",
+        "set",
+        "values",
+        "limit",
+        "offset",
+        "union",
+        "all",
+        "distinct",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+        "asc",
+        "desc",
+        "using",
+        "returning",
+    ]
+    .iter()
+    .any(|k| starts_keyword(&lower, k))
+}
+
+fn continuation_line(raw: &str, clean: &str, from_sql_logger: bool, clause: bool) -> bool {
+    if clean.is_empty() || clean.len() > 16_000 {
+        return false;
+    }
+    // Another subsystem's log line must not be appended to the SQL.
+    if logs::parse_line(0, raw).is_some() && !from_sql_logger {
+        return false;
+    }
+    if from_sql_logger || clause {
+        return true;
+    }
+    // Hibernate 5 prints continuation lines without a header, indented under
+    // the `Hibernate: ` prefix. Accept only clearly SQL-ish fragments so
+    // ordinary application output cannot be swallowed.
+    looks_like_sql_fragment(clean)
+}
+
+fn looks_like_sql_fragment(clean: &str) -> bool {
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || c.is_ascii_whitespace()
+            || matches!(
+                c,
+                '_' | '.'
+                    | ','
+                    | '('
+                    | ')'
+                    | '?'
+                    | ':'
+                    | '='
+                    | '<'
+                    | '>'
+                    | '!'
+                    | '+'
+                    | '-'
+                    | '*'
+                    | '/'
+                    | '\''
+                    | '"'
+                    | '%'
+                    | '$'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '@'
+                    | '#'
+                    | '|'
+                    | '&'
+            )
+    };
+    if !clean.chars().all(allowed) {
+        return false;
+    }
+    if clean
+        .chars()
+        .any(|c| matches!(c, '?' | ',' | '.' | '=' | '(' | ')' | '*' | '<' | '>' | ':'))
+    {
+        return true;
+    }
+    let mut words = clean.split_whitespace();
+    let first = words.next().unwrap_or("");
+    words.next().is_some() || first.ends_with(';') || first.parse::<f64>().is_ok()
 }
 
 /// Strips a WildFly log header, a `Hibernate:` prefix or a `HHH000xxx:` code.
@@ -86,32 +243,6 @@ pub fn clean_line(raw: &str) -> String {
         }
     }
     without_prefix
-}
-
-fn sql_line(clean: &str) -> Option<String> {
-    let text = clean.trim();
-    if text.len() > 16_000 {
-        return None;
-    }
-    let lower = text.to_ascii_lowercase();
-    let keyword = [
-        "select ",
-        "select\n",
-        "from ",
-        "insert ",
-        "update ",
-        "delete ",
-        "with ",
-        "merge ",
-        "call ",
-        "create ",
-        "alter ",
-        "drop ",
-        "truncate ",
-    ]
-    .iter()
-    .find(|k| lower.starts_with(**k));
-    keyword.map(|_| text.to_owned())
 }
 
 /// `binding parameter [1] as [VARCHAR] - [bruno]` (Hibernate 5) and
@@ -549,6 +680,66 @@ binding parameter [2] as [INTEGER] - [null]
         assert_eq!(six.len(), 1);
         assert_eq!(six[0].binds[0].value, "bruno");
         assert_eq!(six[0].binds[0].type_hint, "VARCHAR");
+    }
+
+    const FORMATTED_HIBERNATE_6: &str = "\
+2026-11-26 14:00:00,001 DEBUG [org.hibernate.SQL] (default task-1) select
+2026-11-26 14:00:00,001 DEBUG [org.hibernate.SQL] (default task-1)     u.id,
+2026-11-26 14:00:00,001 DEBUG [org.hibernate.SQL] (default task-1)     u.name
+2026-11-26 14:00:00,001 DEBUG [org.hibernate.SQL] (default task-1) from
+2026-11-26 14:00:00,001 DEBUG [org.hibernate.SQL] (default task-1)     users u
+2026-11-26 14:00:00,001 DEBUG [org.hibernate.SQL] (default task-1) where
+2026-11-26 14:00:00,001 DEBUG [org.hibernate.SQL] (default task-1)     u.id=?
+2026-11-26 14:00:00,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (1:BIGINT) <- [7]
+";
+
+    #[test]
+    fn formatted_sql_is_collected_before_binding() {
+        let parsed = parse_queries(FORMATTED_HIBERNATE_6);
+        // One statement, not seven, with all continuation lines attached.
+        assert_eq!(parsed.len(), 1, "{parsed:#?}");
+        assert_eq!(
+            parsed[0].sql,
+            "select u.id, u.name from users u where u.id=?"
+        );
+        assert_eq!(parsed[0].binds.len(), 1);
+        assert_eq!(parsed[0].binds[0].index, 1);
+        assert_eq!(parsed[0].binds[0].value, "7");
+        assert_eq!(
+            bind_query(&parsed[0]),
+            "select u.id, u.name from users u where u.id=7"
+        );
+    }
+
+    #[test]
+    fn formatted_and_single_line_statements_coexist() {
+        let text = format!("{FORMATTED_HIBERNATE_6}{HIBERNATE_6}");
+        let parsed = parse_queries(&text);
+        assert_eq!(parsed.len(), 2, "{parsed:#?}");
+        assert!(parsed[0].sql.contains("u.id=?"));
+        assert!(parsed[1].sql.starts_with("select u1_0.id"));
+        assert_eq!(parsed[1].binds.len(), 1);
+    }
+
+    #[test]
+    fn hibernate_5_indented_continuations_are_kept() {
+        let text = "\
+Hibernate: select
+    u.id,
+    u.name
+from
+    users u
+where
+    u.id=?
+binding parameter [1] as [BIGINT] - [7]
+";
+        let parsed = parse_queries(text);
+        assert_eq!(parsed.len(), 1, "{parsed:#?}");
+        assert_eq!(
+            parsed[0].sql,
+            "select u.id, u.name from users u where u.id=?"
+        );
+        assert_eq!(bind_query(&parsed[0]).ends_with("u.id=7"), true);
     }
 
     #[test]

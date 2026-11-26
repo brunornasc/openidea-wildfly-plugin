@@ -385,7 +385,7 @@ src/i18n.rs              language setting and catalog lookup
 src/page.html            sandboxed log UI (filters, queries, actions)
 ```
 
-All parsing logic is pure and covered by `cargo test` (80 tests); host
+All parsing logic is pure and covered by `cargo test` (88 tests); host
 integrations are exercised against `MockHost`. There are regression tests for
 "a successful `unzip` that produces no WildFly layout must fail loudly", for
 "a failed view deploy must show an error notification", for selecting a WAR
