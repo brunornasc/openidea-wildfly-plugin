@@ -11,6 +11,7 @@ mod config;
 mod i18n;
 mod idea;
 mod logs;
+mod maven;
 mod queries;
 mod versions;
 
@@ -44,6 +45,10 @@ pub struct WildFly {
     cursors: BTreeMap<String, logs::Cursor>,
     /// Hibernate queries parsed from the last log read.
     parsed_queries: Vec<queries::Query>,
+    /// Where the Hibernate tab was last cleared: (query source, byte offset,
+    /// lines before it). Only what comes after is parsed again, so the old
+    /// queries do not reappear on the next poll.
+    query_floor: BTreeMap<String, (String, usize, usize)>,
     /// Release list, refreshed on demand (built-in catalogue when empty).
     catalog: Vec<String>,
     /// Active log filter per project (several windows can be open at once).
@@ -104,6 +109,64 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_owned()
 }
 
+fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/') || path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':')
+}
+
+fn env_pairs(config: &config::Config) -> Vec<(String, String)> {
+    config
+        .env
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// Copies an artifact into an external installation's deployment scanner with
+/// the same process grants used to copy a JBOSS_HOME; `fs.write` cannot reach
+/// a path outside the project.
+fn copy_to_deployment(
+    root: &str,
+    paths: &config::Paths,
+    source: &str,
+    name: &str,
+) -> Result<(), Error> {
+    let target = config::join(&paths.deployments, name);
+    let (program, args, success_range) = if config::is_windows(root) {
+        let source_dir = source
+            .rsplit_once(['/', '\\'])
+            .map(|(dir, _)| dir)
+            .unwrap_or(".");
+        (
+            "robocopy",
+            vec![
+                source_dir.to_owned(),
+                paths.deployments.clone(),
+                name.to_owned(),
+            ],
+            true,
+        )
+    } else {
+        ("cp", vec![source.to_owned(), target.clone()], false)
+    };
+    let out = host::run_command(&Command::new(program).args(args), None, None)?;
+    let ok = if success_range {
+        out.status.is_some_and(|status| (0..8).contains(&status))
+    } else {
+        out.status == Some(0)
+    };
+    if !ok {
+        return Err(Error::Failed(i18n::tf(
+            "Could not copy {name} to {path}: {detail}",
+            &[
+                ("name", name),
+                ("path", &paths.deployments),
+                ("detail", &first_line(&out.stderr)),
+            ],
+        )));
+    }
+    Ok(())
+}
+
 /// `None` = still booting, `Some(None)` = clean boot,
 /// `Some(Some(warning))` = `WFLYSRV0026`, started with errors.
 fn boot_outcome(text: &str) -> Option<Option<String>> {
@@ -144,6 +207,14 @@ fn apply_config_field(root: &str, key: &str, value: &str) -> Result<(), Error> {
     let mut state = config::load(root);
     let old = state.config.clone();
     match key {
+        // Switching configuration must not overwrite the newly activated
+        // profile with the fields of the previous one.
+        "profile" => {
+            if state.activate_profile(value) {
+                return config::save(root, &state);
+            }
+            return Ok(());
+        }
         "version" => state.config.version = value.to_owned(),
         "httpPort" => state.config.http_port = value.parse().unwrap_or(old.http_port),
         "managementPort" => {
@@ -161,8 +232,25 @@ fn apply_config_field(root: &str, key: &str, value: &str) -> Result<(), Error> {
         "javaOpts" => state.config.java_opts = value.to_owned(),
         "serverArgs" => state.config.server_args = value.to_owned(),
         "serverConfig" => state.config.server_config = value.to_owned(),
+        "env" => state.config.env = config::parse_env(value),
+        "home" => {
+            let home = value.trim().trim_end_matches(['/', '\\']).to_owned();
+            let previous = state.config.home.clone();
+            state.config.home = home.clone();
+            if !home.is_empty() {
+                state.config.env.insert("JBOSS_HOME".into(), home);
+            } else if state
+                .config
+                .env
+                .get("JBOSS_HOME")
+                .is_some_and(|current| current == &previous)
+            {
+                state.config.env.remove("JBOSS_HOME");
+            }
+        }
         _ => return Ok(()),
     }
+    state.sync_active_profile();
     config::save(root, &state)
 }
 
@@ -170,6 +258,7 @@ fn reset_config(root: &str) -> Result<(), Error> {
     let mut state = config::load(root);
     state.config = config::Config::for_root(root);
     state.config.version = config::default_version();
+    state.sync_active_profile();
     config::save(root, &state)
 }
 
@@ -218,7 +307,7 @@ impl WildFly {
         project: &openidea_plugin::host::Project,
         root: &str,
     ) -> Result<String, Error> {
-        let imports = idea::scan(project, root)?;
+        let mut imports = idea::scan(project, root)?;
         if imports.is_empty() {
             // `.idea/artifacts/*.xml` is still useful on its own: keep the
             // artifact names as deploy candidates even without a run config.
@@ -254,7 +343,18 @@ impl WildFly {
             notify(NotificationLevel::Warning, "WildFly", &message);
             return Ok(message);
         }
-        let chosen = if imports.len() == 1 {
+        // `$USER_HOME$` becomes `~` in the sandbox; Java cannot expand it, so
+        // ask once for the real installation folder before previewing.
+        idea::resolve_user_paths(&mut imports)?;
+        // Keep every discovered configuration. IntelliJ's selected one (when
+        // present) becomes active immediately; the others stay available in
+        // "WildFly: Choose configuration" without another import.
+        let selected = idea::selected_name(project);
+        let chosen = if let Some(selected) = selected.as_deref()
+            && let Some(index) = imports.iter().position(|entry| entry.name == selected)
+        {
+            index
+        } else if imports.len() == 1 {
             0
         } else {
             let items: Vec<_> = imports
@@ -268,19 +368,30 @@ impl WildFly {
                     .description(&entry.found.join(", "))
                 })
                 .collect();
-            host::pick(&i18n::t("WildFly: IntelliJ configuration"), &items)?
+            host::pick(&i18n::t("WildFly: configuration to activate"), &items)?
                 .ok_or(Error::Cancelled)?
                 .parse::<usize>()
                 .unwrap_or(0)
         };
-        let Some(import) = imports.get(chosen) else {
+        let Some(active) = imports.get(chosen) else {
             return Err(Error::NotFound(i18n::t("chosen configuration")));
         };
-        let summary = import.summary();
+        let summary = imports
+            .iter()
+            .map(|entry| {
+                let marker = if entry.name == active.name {
+                    i18n::t(" [active]")
+                } else {
+                    String::new()
+                };
+                format!("{}{}", entry.summary(), marker)
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
         if !host::confirm(&i18n::t("WildFly: import from IntelliJ"), &summary)? {
             return Ok(i18n::t("Import canceled; nothing was changed."));
         }
-        idea::apply(root, import)?;
+        idea::apply_many(root, &imports, &active.name)?;
         refresh_all();
         notify(
             NotificationLevel::Info,
@@ -288,8 +399,56 @@ impl WildFly {
             &i18n::t("IntelliJ settings imported."),
         );
         Ok(i18n::tf(
-            "Imported from {source}:\n{summary}",
-            &[("source", &import.source), ("summary", &summary)],
+            "Imported {count} configuration(s); active: {active}.\n{summary}",
+            &[
+                ("count", &imports.len().to_string()),
+                ("active", &active.name),
+                ("summary", &summary),
+            ],
+        ))
+    }
+
+    /// Lets the user switch between configurations imported from IntelliJ
+    /// (or any other previously saved profile).
+    fn choose_profile(&self, root: &str) -> Result<String, Error> {
+        let mut state = config::load(root);
+        if state.profiles.is_empty() {
+            let message = i18n::t(
+                "No saved configuration yet. Run 'WildFly: Import IntelliJ settings (.idea)' first.",
+            );
+            notify(NotificationLevel::Warning, "WildFly", &message);
+            return Ok(message);
+        }
+        let active = state.active_profile.clone().unwrap_or_default();
+        let items: Vec<_> = state
+            .profiles
+            .iter()
+            .map(|(name, profile)| {
+                let current = *name == active;
+                let label = if current {
+                    i18n::tf("{name} (active)", &[("name", name)])
+                } else {
+                    name.clone()
+                };
+                openidea_plugin::PickItem::new(name, &label).description(&i18n::tf(
+                    "{source} — {profile}",
+                    &[
+                        ("source", &profile.source),
+                        ("profile", &profile.config.server_config),
+                    ],
+                ))
+            })
+            .collect();
+        let chosen = host::pick(&i18n::t("WildFly: choose configuration"), &items)?
+            .ok_or(Error::Cancelled)?;
+        if !state.activate_profile(&chosen) {
+            return Err(Error::NotFound(chosen));
+        }
+        config::save(root, &state)?;
+        refresh_all();
+        Ok(i18n::tf(
+            "Active configuration: {name}. It will be used on the next Run/Debug.",
+            &[("name", &chosen)],
         ))
     }
 
@@ -517,6 +676,11 @@ impl WildFly {
                 ("errors", &errors.to_string()),
             ],
         );
+        if let Some(active) = &state.active_profile
+            && !active.is_empty()
+        {
+            text.push_str(&i18n::tf(" · configuration {name}", &[("name", active)]));
+        }
         if let Some(warning) = &state.boot_warning {
             text.push_str(&format!(" · {}", clip(warning, 160)));
         }
@@ -562,18 +726,100 @@ impl WildFly {
         let _ = host::set_status_item_menu("wildfly", &item, &menu);
     }
 
+    /// Runs the imported IntelliJ "Before launch" Maven tasks in order. The
+    /// plugin's own Run/Debug commands call this; the IDE's dynamic launch
+    /// configurations cannot express before-launch tasks yet.
+    fn run_before_launch(
+        &self,
+        ctx: &Invocation,
+        _root: &str,
+        state: &config::State,
+    ) -> Result<(), Error> {
+        let steps: Vec<&config::LaunchStep> = state
+            .config
+            .before_launch
+            .iter()
+            .filter(|step| step.enabled)
+            .filter(|step| !step.goals.trim().is_empty())
+            .collect();
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
+        let total = steps.len();
+        for (done, step) in steps.into_iter().enumerate() {
+            let title = i18n::tf(
+                "WildFly: before launch {done}/{total}",
+                &[
+                    ("done", &(done + 1).to_string()),
+                    ("total", &total.to_string()),
+                ],
+            );
+            let task = host::begin_task(&title, true);
+            if task.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let mut args = Vec::new();
+            if !step.file.trim().is_empty() {
+                args.push("-f".to_owned());
+                args.push(step.file.clone());
+            }
+            args.extend(config::shell_words(&step.goals));
+            let outline = step
+                .file
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Maven");
+            task.report(
+                0,
+                Some(1),
+                Some(&i18n::tf(
+                    "Maven {goals} ({file})",
+                    &[("goals", &clip(&step.goals, 100)), ("file", outline)],
+                )),
+            );
+            let out = host::run_command(&Command::new("mvn").args(args), Some(&project), None)?;
+            if out.status != Some(0) {
+                let detail = if !out.stderr.trim().is_empty() {
+                    first_line(&out.stderr)
+                } else {
+                    out.stdout
+                        .lines()
+                        .rev()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned()
+                };
+                return Err(Error::Failed(i18n::tf(
+                    "Before-launch step {done}/{total} failed ({file}): {detail}",
+                    &[
+                        ("done", &(done + 1).to_string()),
+                        ("total", &total.to_string()),
+                        ("file", outline),
+                        ("detail", &detail),
+                    ],
+                )));
+            }
+            task.report(1, Some(1), Some(&i18n::t("Before launch finished.")));
+        }
+        Ok(())
+    }
+
     /// Starts the server through the IDE's Run/Debug flow, falling back to a
     /// host-owned terminal session when the run configuration has not been
     /// detected yet (projects without one of the marker files).
     fn launch(&mut self, _ctx: &Invocation, root: &str, debug: bool) -> Result<String, Error> {
         let state = config::load(root);
         let paths = config::paths(root, &state.config)?;
-        if !versions::installed(&paths) {
+        if !versions::available(&paths) {
             return Err(Error::Failed(i18n::tf(
                 "WildFly {version} is not installed in this project. Run 'WildFly: Download and install version'.",
                 &[("version", &state.config.version)],
             )));
         }
+        self.run_before_launch(_ctx, root, &state)?;
         let id = if debug { DEBUG_CONFIG } else { RUN_CONFIG };
         let started = host::start_run(id, &[], debug);
         let run_id = match started {
@@ -587,8 +833,11 @@ impl WildFly {
                     "WildFly (Run)"
                 };
                 let key = format!("wildfly-{}", config::project_key(root));
-                let run_id =
-                    host::open_terminal_session(&key, title, &Command::new("java").args(args))?;
+                let mut command = Command::new("java").args(args);
+                for (name, value) in env_pairs(&state.config) {
+                    command = command.env(&name, &value);
+                }
+                let run_id = host::open_terminal_session(&key, title, &command)?;
                 notify(
                     NotificationLevel::Info,
                     "WildFly",
@@ -633,13 +882,30 @@ impl WildFly {
 
     /// Every built `.war`/`.ear` in the project. `find_files` uses the project
     /// index (which often excludes generated folders such as `target/`), so
-    /// classic output paths are additionally probed on disk with `exists`.
+    /// classic output paths and Maven module POMs are additionally probed on
+    /// disk. An artifact path imported from IntelliJ is preferred.
     fn artifact_paths(
         &self,
         project: &openidea_plugin::host::Project,
         root: &str,
         state: &config::State,
     ) -> Vec<String> {
+        let mut preferred: Vec<String> = Vec::new();
+        if let Some(path) = state
+            .artifact_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        {
+            let absolute = if is_absolute_path(path) {
+                path.to_owned()
+            } else {
+                config::join(root, path)
+            };
+            if project.exists(&absolute).unwrap_or(false) || host::fs::stat(&absolute).is_ok() {
+                preferred.push(absolute);
+            }
+        }
+
         let mut found: Vec<String> = Vec::new();
         for glob in [
             "**/target/*.war",
@@ -663,6 +929,8 @@ impl WildFly {
             format!("target/{name}.ear"),
             format!("build/libs/{name}.war"),
             format!("build/libs/{name}.ear"),
+            format!("out/artifacts/{name}.war"),
+            format!("out/artifacts/{name}.ear"),
         ];
         for candidate in &state.artifact_candidates {
             probes.push(format!("target/{candidate}"));
@@ -677,10 +945,20 @@ impl WildFly {
                 found.push(config::join(root, &rel));
             }
         }
+        // Multi-module Maven projects often build the EAR/WAR under
+        // `module/target`, and that folder is invisible to the project index.
+        found.extend(maven::artifacts(project, root, &state.artifact_candidates));
         found.sort();
         found.dedup();
-        found.truncate(50);
-        found
+
+        let mut out = preferred;
+        for path in found {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        out.truncate(50);
+        out
     }
 
     /// Deploy always reports what happened: commands invoked from a view do not
@@ -722,7 +1000,7 @@ impl WildFly {
                 hint
             )));
         }
-        if host::fs::stat(&paths.deployments).is_err() {
+        if !paths.external && host::fs::stat(&paths.deployments).is_err() {
             return Err(Error::Failed(i18n::t(
                 "The WildFly deployment directory is missing. Install this project's WildFly version first (Install / Install local ZIP).",
             )));
@@ -744,20 +1022,25 @@ impl WildFly {
                 .collect();
             host::pick(&i18n::t("WildFly: artifact to deploy"), &items)?.ok_or(Error::Cancelled)?
         };
-        let bytes = project.read_bytes(&chosen).map_err(|e| {
-            Error::Failed(i18n::tf(
-                "Could not read {path}: {error}",
-                &[("path", &chosen), ("error", &e.to_string())],
-            ))
-        })?;
         let name = chosen
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or("app.war")
             .to_owned();
-        host::fs::write_bytes(&config::join(&paths.deployments, &name), &bytes)?;
+        if paths.external {
+            copy_to_deployment(root, &paths, &chosen, &name)?;
+        } else {
+            let bytes = project.read_bytes(&chosen).map_err(|e| {
+                Error::Failed(i18n::tf(
+                    "Could not read {path}: {error}",
+                    &[("path", &chosen), ("error", &e.to_string())],
+                ))
+            })?;
+            host::fs::write_bytes(&config::join(&paths.deployments, &name), &bytes)?;
+        }
         let mut state = config::load(root);
         state.artifact = Some(name.clone());
+        state.artifact_path = Some(chosen.clone());
         config::save(root, &state)?;
         refresh_all();
         Ok(i18n::tf(
@@ -799,10 +1082,27 @@ impl WildFly {
         }
     }
 
-    fn update_queries(&mut self, paths: &config::Paths) -> Result<(), Error> {
+    fn update_queries(&mut self, root: &str, paths: &config::Paths) -> Result<(), Error> {
         let path = self.query_source(paths);
-        let text = logs::read_text(&path, tail_lines()).unwrap_or_default();
-        let parsed = queries::parse_queries(&text);
+        let full = logs::read_text(&path, tail_lines()).unwrap_or_default();
+        // After the Hibernate tab was cleared, parse only what came after it.
+        // The floor is dropped when the log rotated (it is past the new end).
+        let floor = self
+            .query_floor
+            .get(root)
+            .filter(|(source, offset, _)| *source == path && *offset <= full.len())
+            .map(|(_, offset, _)| *offset);
+        if floor.is_none() {
+            self.query_floor.remove(root);
+        }
+        let (text, line_base) = match floor {
+            Some(offset) => (&full[offset..], full[..offset].lines().count()),
+            None => (full.as_str(), 0),
+        };
+        let mut parsed = queries::parse_queries(text);
+        for query in &mut parsed {
+            query.line += line_base;
+        }
         self.parsed_queries = parsed.clone();
         let list: Vec<Value> = parsed
             .iter()
@@ -826,7 +1126,7 @@ impl WildFly {
         let paths = config::paths(root, &state.config)?;
         // Always re-read for this project: one plugin instance serves every
         // window, so a cached list could belong to another project.
-        self.update_queries(&paths)?;
+        self.update_queries(root, &paths)?;
         let query = self
             .parsed_queries
             .get(id)
@@ -854,7 +1154,7 @@ impl WildFly {
     fn interactive_query(&mut self, root: &str, mode: &str) -> Result<String, Error> {
         let state = config::load(root);
         let paths = config::paths(root, &state.config)?;
-        self.update_queries(&paths)?;
+        self.update_queries(root, &paths)?;
         if self.parsed_queries.is_empty() {
             return Err(Error::Failed(i18n::t(
                 "No Hibernate queries found in the logs. Enable org.hibernate.SQL logging.",
@@ -881,23 +1181,18 @@ impl WildFly {
         self.query_action(root, mode, id)
     }
 
-    fn skip_to_end(&mut self, root: &str, paths: &config::Paths) {
-        for (source, path) in [
-            ("server.log", &paths.server_log),
-            ("queries.log", &paths.queries_log),
-        ] {
-            let size = host::fs::stat(path).map(|s| s.size as usize).unwrap_or(0);
-            let line_no = logs::read_text(path, tail_lines())
-                .map(|t| t.lines().count())
-                .unwrap_or(0);
-            self.cursors.insert(
-                format!("{root}|{source}"),
-                logs::Cursor {
-                    offset: size,
-                    line_no,
-                },
-            );
-        }
+    fn skip_to_end(&mut self, root: &str, source: &str, path: &str) {
+        let size = host::fs::stat(path).map(|s| s.size as usize).unwrap_or(0);
+        let line_no = logs::read_text(path, tail_lines())
+            .map(|t| t.lines().count())
+            .unwrap_or(0);
+        self.cursors.insert(
+            format!("{root}|{source}"),
+            logs::Cursor {
+                offset: size,
+                line_no,
+            },
+        );
     }
 
     /// One live-log tick: read only what was appended, filter, and push it to
@@ -932,7 +1227,7 @@ impl WildFly {
         }
         post(&json!({ "op": "status", "text": self.status_text(root) }))?;
         if queries_dirty || self.parsed_queries.is_empty() {
-            self.update_queries(&paths)?;
+            self.update_queries(root, &paths)?;
         }
         Ok(())
     }
@@ -945,9 +1240,12 @@ impl WildFly {
         let next = if stopped || status == Some(0) {
             config::Status::Stopped
         } else {
+            let code = status
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "?".to_owned());
             config::Status::Error(i18n::tf(
-                "process exited with status {status:?}",
-                &[("status", &format!("{status:?}"))],
+                "process exited with status {status}",
+                &[("status", &code)],
             ))
         };
         let mut state = config::load(&root);
@@ -1015,6 +1313,10 @@ impl WildFly {
                 let root = root_of(ctx)?;
                 let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
                 Ok(Some(self.import_idea(&project, &root)?))
+            }
+            "choose-profile" => {
+                let root = root_of(ctx)?;
+                Ok(Some(self.choose_profile(&root)?))
             }
             "export-idea" => {
                 let root = root_of(ctx)?;
@@ -1228,40 +1530,84 @@ impl Plugin for WildFly {
 impl LaunchConfigurations for WildFly {
     fn launch_configurations(&mut self, root: &str) -> Vec<PluginLaunchConfiguration> {
         let state = config::load(root);
-        let Ok(paths) = config::paths(root, &state.config) else {
-            return Vec::new();
-        };
-        if !versions::installed(&paths) {
-            return Vec::new();
-        }
         let windows = config::is_windows(root);
-        let configuration = |id: &str, name: String, debug: bool| PluginLaunchConfiguration {
-            config: PluginRunConfiguration {
-                id: id.into(),
-                name,
-                program: "java".into(),
-                args: config::java_args(&state.config, &paths, debug, windows),
-                cwd: None,
-                test: false,
-                framework: None,
-            },
-            env: Vec::new(),
-            debugger: debug.then(|| Debugger::Launch {
-                language: "java".into(),
-            }),
+        let configuration = |id: &str,
+                             name: String,
+                             config: &config::Config,
+                             paths: &config::Paths,
+                             debug: bool|
+         -> Option<PluginLaunchConfiguration> {
+            if !versions::available(paths) {
+                return None;
+            }
+            Some(PluginLaunchConfiguration {
+                config: PluginRunConfiguration {
+                    id: id.into(),
+                    name,
+                    program: "java".into(),
+                    args: config::java_args(config, paths, debug, windows),
+                    cwd: None,
+                    test: false,
+                    framework: None,
+                },
+                env: env_pairs(config),
+                debugger: debug.then(|| Debugger::Launch {
+                    language: "java".into(),
+                }),
+            })
         };
-        vec![
-            configuration(
+        let mut out = Vec::new();
+        if let Ok(paths) = config::paths(root, &state.config) {
+            out.extend(configuration(
                 RUN_CONFIG,
                 format!("WildFly {} (Run)", state.config.version),
+                &state.config,
+                &paths,
                 false,
-            ),
-            configuration(
+            ));
+            out.extend(configuration(
                 DEBUG_CONFIG,
                 format!("WildFly {} (Debug)", state.config.version),
+                &state.config,
+                &paths,
                 true,
-            ),
-        ]
+            ));
+        }
+        // Expose every imported configuration in the IDE's Run picker, so the
+        // user can start either one without changing the active profile first.
+        for (name, profile) in &state.profiles {
+            if state.active_profile.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let Ok(paths) = config::paths(root, &profile.config) else {
+                continue;
+            };
+            let slug: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            out.extend(configuration(
+                &format!("wildfly-profile-{slug}-run"),
+                format!("{name} (Run)"),
+                &profile.config,
+                &paths,
+                false,
+            ));
+            out.extend(configuration(
+                &format!("wildfly-profile-{slug}-debug"),
+                format!("{name} (Debug)"),
+                &profile.config,
+                &paths,
+                true,
+            ));
+        }
+        out
     }
 }
 
@@ -1347,7 +1693,7 @@ impl WildFly {
                     "Configuration is also available in its own tab. Changes are saved per project.",
                 )));
         }
-        let installed = versions::installed(&paths);
+        let installed = versions::available(&paths);
         let lines = self.server_lines(&root).unwrap_or_default();
         let error_count = logs::errors(&lines).len();
         let deploys = logs::deploy_states(&paths, &lines);
@@ -1438,6 +1784,99 @@ impl WildFly {
             .detail(&i18n::t("double-click 'Deploy artifact…' below"))
             .expandable(true),
         ];
+        if !state.profiles.is_empty() {
+            let active = state.active_profile.clone().unwrap_or_default();
+            items.push(
+                TreeItem::new(
+                    "profiles",
+                    &i18n::tf(
+                        "Configurations — {count} imported (active: {active})",
+                        &[
+                            ("count", &state.profiles.len().to_string()),
+                            ("active", &active),
+                        ],
+                    ),
+                )
+                .icon("folder")
+                .detail(&i18n::t(
+                    "switch at any time with 'Choose configuration' below",
+                ))
+                .expandable(true),
+            );
+            for (name, profile) in &state.profiles {
+                let label = if *name == active {
+                    i18n::tf("{name} (active)", &[("name", name)])
+                } else {
+                    name.clone()
+                };
+                items.push(
+                    TreeItem::new(&format!("profile:{name}"), &label)
+                        .parent("profiles")
+                        .detail(&i18n::tf(
+                            "{source} · {profile}",
+                            &[
+                                ("source", &profile.source),
+                                ("profile", &profile.config.server_config),
+                            ],
+                        )),
+                );
+            }
+        }
+        if !state.config.env.is_empty() {
+            items.push(
+                TreeItem::new(
+                    "environment",
+                    &i18n::tf(
+                        "Environment — {count} variable(s)",
+                        &[("count", &state.config.env.len().to_string())],
+                    ),
+                )
+                .icon("terminal")
+                .detail(&i18n::t("edit NAME=VALUE lines in Configuration"))
+                .expandable(true),
+            );
+            for name in state.config.env.keys() {
+                items.push(TreeItem::new(&format!("env:{name}"), name).parent("environment"));
+            }
+        }
+        if !state.config.before_launch.is_empty() {
+            items.push(
+                TreeItem::new(
+                    "before-launch",
+                    &i18n::tf(
+                        "Before launch — {count} step(s)",
+                        &[("count", &state.config.before_launch.len().to_string())],
+                    ),
+                )
+                .icon("run")
+                .detail(&i18n::t("Maven tasks run before WildFly Run/Debug"))
+                .expandable(true),
+            );
+            for (index, step) in state.config.before_launch.iter().enumerate() {
+                let file = step
+                    .file
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Maven");
+                let label = if step.enabled {
+                    i18n::tf(
+                        "{index}. {file}",
+                        &[("index", &(index + 1).to_string()), ("file", file)],
+                    )
+                } else {
+                    i18n::tf(
+                        "{index}. {file} (disabled)",
+                        &[("index", &(index + 1).to_string()), ("file", file)],
+                    )
+                };
+                items.push(
+                    TreeItem::new(&format!("before-launch:{index}"), &label)
+                        .parent("before-launch")
+                        .detail(&clip(&step.goals, 180)),
+                );
+            }
+        }
         // Always give the node a real child: an expandable tree item with no
         // children is rendered by the IDE as a perpetual "Loading..." row.
         items.push(
@@ -1500,6 +1939,7 @@ impl WildFly {
             ("configure", "Configure", Some("settings")),
             ("import-idea", "Import .idea", Some("folder")),
             ("export-idea", "Export .idea", Some("upload")),
+            ("choose-profile", "Choose configuration", Some("folder")),
             ("choose-server-config", "Server profile", Some("file")),
         ] {
             let mut button = Button::new(id, &i18n::t(label));
@@ -1594,7 +2034,17 @@ impl WildFly {
             .collect();
         let paths = config::paths(root, config)?;
         let profile_choices = config::available_server_configs(&paths, &config.server_config);
-        Ok(vec![
+        let state = config::load(root);
+        let mut fields = Vec::new();
+        if !state.profiles.is_empty() {
+            let names: Vec<String> = state.profiles.keys().cloned().collect();
+            fields.push(Field::new(
+                "profile",
+                &i18n::t("Configuration (imported from IntelliJ)"),
+                FieldValue::Choice(names, state.active_profile.clone().unwrap_or_default()),
+            ));
+        }
+        fields.extend([
             Field::new(
                 "version",
                 &i18n::t("WildFly version"),
@@ -1655,7 +2105,18 @@ impl WildFly {
                 &i18n::t("Server profile (standalone*.xml)"),
                 FieldValue::Choice(profile_choices, config.server_config.clone()),
             ),
-        ])
+            Field::new(
+                "home",
+                &i18n::t("Existing WildFly installation (empty = plugin-managed)"),
+                FieldValue::Text(config.home.clone()),
+            ),
+            Field::new(
+                "env",
+                &i18n::t("Environment variables (one NAME=VALUE per line)"),
+                FieldValue::Multiline(config::env_text(&config.env)),
+            ),
+        ]);
+        Ok(fields)
     }
 
     fn render_config(&mut self, ctx: &Invocation) -> Result<View, Error> {
@@ -1669,10 +2130,13 @@ impl WildFly {
         Ok(View::new(Body::Form(fields))
             .button(Button::new("reset", &i18n::t("Restore defaults")).icon("refresh"))
             .button(
+                Button::new("choose-profile", &i18n::t("Choose configuration")).icon("folder"),
+            )
+            .button(
                 Button::new("open-server-config", &i18n::t("Open profile in editor")).icon("edit"),
             )
             .status(&i18n::t(
-                "Changes are saved per project and applied on the next Run/Debug. Use 'Import .idea' / 'Export .idea' for IntelliJ.",
+                "Environment variables accept one NAME=VALUE per line. Changes are saved per project and applied on the next Run/Debug.",
             )))
     }
 
@@ -1727,6 +2191,10 @@ impl WildFly {
         let root = root_of(ctx)?;
         match event {
             ViewEvent::Button(id) if id == "reset" => reset_config(&root)?,
+            ViewEvent::Button(id) if id == "choose-profile" => {
+                let _ = self.choose_profile(&root)?;
+                return Ok(());
+            }
             ViewEvent::Button(id) if id == "open-server-config" => {
                 let _ = self.open_server_config(&root)?;
                 return Ok(());
@@ -1816,8 +2284,30 @@ impl WildFly {
             }
             "poll" => self.poll_logs(&root)?,
             "clear" => {
-                self.skip_to_end(&root, &paths);
-                post(&json!({ "op": "reset" }))?;
+                // Only the selected tab: server.log, queries.log or the
+                // Hibernate list. The others keep their contents.
+                match message["source"].as_str().unwrap_or("server") {
+                    "queries" => {
+                        let path = self.query_source(&paths);
+                        let offset = host::fs::stat(&path)
+                            .map(|s| s.size as usize)
+                            .unwrap_or(0);
+                        let line_no = logs::read_text(&path, tail_lines())
+                            .map(|t| t.lines().count())
+                            .unwrap_or(0);
+                        self.query_floor.insert(root.clone(), (path, offset, line_no));
+                        self.parsed_queries.clear();
+                        post(&json!({ "op": "cleared", "source": "queries" }))?;
+                    }
+                    "queries-log" => {
+                        self.skip_to_end(&root, "queries.log", &paths.queries_log);
+                        post(&json!({ "op": "cleared", "source": "queries.log" }))?;
+                    }
+                    _ => {
+                        self.skip_to_end(&root, "server.log", &paths.server_log);
+                        post(&json!({ "op": "cleared", "source": "server.log" }))?;
+                    }
+                }
             }
             "tail" => {
                 let source = message["source"].as_str().unwrap_or("server.log");
@@ -1832,7 +2322,7 @@ impl WildFly {
                 }
             }
             "refresh" => {
-                self.update_queries(&paths)?;
+                self.update_queries(&root, &paths)?;
                 post(&json!({ "op": "status", "text": self.status_text(&root) }))?;
             }
             _ => {}
@@ -1873,7 +2363,10 @@ mod tests {
             "process:java",
             "process:curl",
             "process:unzip",
+            "process:mvn",
             "process:tail",
+            "process:cp",
+            "process:robocopy",
             "clipboard",
             "project.write",
         ]);
@@ -1928,11 +2421,15 @@ mod tests {
     fn run_starts_the_project_run_configuration_and_tracks_status() {
         let host = host();
         installed_files(&host, config::DEFAULT_VERSION);
+        let mut state = config::load(ROOT);
+        state.config.env.insert("API_KEY".into(), "value".into());
+        config::save(ROOT, &state).unwrap();
         let mut plugin = WildFly::default();
         let configs = plugin.launch_configurations(ROOT);
         host.set_run_configurations(configs.iter().map(|c| c.config.clone()).collect());
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[0].config.program, "java");
+        assert_eq!(configs[0].env, [("API_KEY".to_owned(), "value".to_owned())]);
 
         let out = plugin.run_command("run", &host.invocation(), None).unwrap();
         assert!(out.unwrap().contains("WildFly started"));
@@ -1942,6 +2439,85 @@ mod tests {
             host.storage()
                 .keys()
                 .any(|k| k.starts_with(config::RUN_PREFIX))
+        );
+    }
+
+    #[test]
+    fn before_launch_runs_only_enabled_maven_steps_in_order() {
+        let host = host();
+        let mut state = config::load(ROOT);
+        state.config.before_launch = vec![
+            config::LaunchStep {
+                enabled: true,
+                file: "/work/entidades/pom.xml".into(),
+                goals: "clean install -DskipTests".into(),
+            },
+            config::LaunchStep {
+                enabled: false,
+                file: "/work/disabled/pom.xml".into(),
+                goals: "package".into(),
+            },
+            config::LaunchStep {
+                enabled: true,
+                file: "/work/aghu/pom.xml".into(),
+                goals: "clean package".into(),
+            },
+        ];
+        config::save(ROOT, &state).unwrap();
+        host.on_process("mvn", |_args, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let plugin = WildFly::default();
+        plugin
+            .run_before_launch(&host.invocation(), ROOT, &state)
+            .unwrap();
+        let runs = host.process_runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[0].args,
+            [
+                "-f",
+                "/work/entidades/pom.xml",
+                "clean",
+                "install",
+                "-DskipTests"
+            ]
+        );
+        assert_eq!(
+            runs[1].args,
+            ["-f", "/work/aghu/pom.xml", "clean", "package"]
+        );
+    }
+
+    #[test]
+    fn external_deploy_copies_with_the_process_grant() {
+        let host = host();
+        host.on_process("cp", |_args, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let config = config::Config {
+            home: "/opt/wildfly".into(),
+            ..config::Config::for_root(ROOT)
+        };
+        let paths = config::paths(ROOT, &config).unwrap();
+        copy_to_deployment(ROOT, &paths, "/work/app/target/app.war", "app.war").unwrap();
+        let runs = host.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "cp");
+        assert_eq!(
+            runs[0].args,
+            [
+                "/work/app/target/app.war",
+                "/opt/wildfly/standalone/deployments/app.war"
+            ]
         );
     }
 
@@ -2003,7 +2579,7 @@ mod tests {
         server_log(
             &host,
             version,
-            "2026-11-25 10:00:00,000 INFO [org.jboss.as] (main) WFLYSRV0025: started\nHibernate: select u.id from users u where u.name=?\nbinding parameter [1] as [VARCHAR] - [bruno]\n2026-11-25 10:00:02,000 ERROR [org.jboss.as] (main) WFLYCTL0001: boom\n",
+            "2026-11-25 10:00:00,000 INFO [org.jboss.as] (main) WFLYSRV0025: started\nHibernate: select u.id from users u where u.name=?\nbinding parameter [1] as [VARCHAR] - [example]\n2026-11-25 10:00:02,000 ERROR [org.jboss.as] (main) WFLYCTL0001: boom\n",
         );
         let mut plugin = WildFly::default();
         let view = plugin.render(LOGS, None, &host.invocation()).unwrap();
@@ -2038,7 +2614,7 @@ mod tests {
         server_log(
             &host,
             version,
-            "Hibernate: select u.id from users u where u.name=?\nbinding parameter [1] as [VARCHAR] - [bruno]\n",
+            "Hibernate: select u.id from users u where u.name=?\nbinding parameter [1] as [VARCHAR] - [example]\n",
         );
         let mut plugin = WildFly::default();
         plugin
@@ -2049,7 +2625,7 @@ mod tests {
             )
             .unwrap();
         let sql = plugin.query_action(ROOT, "bind", 0).unwrap();
-        assert_eq!(sql, "select u.id from users u where u.name='bruno'");
+        assert_eq!(sql, "select u.id from users u where u.name='example'");
         assert_eq!(host.clipboard().as_deref(), Some(sql.as_str()));
     }
 
@@ -2321,6 +2897,65 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_log_tab_skips_only_that_log() {
+        let host = host();
+        let text = "2026-11-25 10:00:00,000 INFO [a] (t) ok\n";
+        server_log(&host, config::DEFAULT_VERSION, text);
+        let mut plugin = WildFly::default();
+        plugin.cursors.insert(
+            format!("{ROOT}|queries.log"),
+            logs::Cursor {
+                offset: 7,
+                line_no: 3,
+            },
+        );
+        plugin
+            .handle(
+                LOGS,
+                ViewEvent::Message(r#"{"op":"clear","source":"server"}"#.into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(
+            plugin.cursors.get(&format!("{ROOT}|server.log")).unwrap().offset,
+            text.len()
+        );
+        assert_eq!(
+            plugin.cursors.get(&format!("{ROOT}|queries.log")).unwrap().offset,
+            7,
+            "another tab keeps its position"
+        );
+    }
+
+    #[test]
+    fn clearing_hibernate_queries_keeps_them_hidden() {
+        let host = host();
+        let paths = config::paths(ROOT, &config::Config::for_root(ROOT)).unwrap();
+        host.add_external_file(
+            &paths.queries_log,
+            "2026-11-25 10:00:00,000 DEBUG [org.hibernate.SQL] (t) select u.id from users u\n\
+             2026-11-25 10:00:00,001 TRACE [org.hibernate.orm.jdbc.bind] (t) binding parameter (1: VARCHAR) <- [example]\n",
+        );
+        let mut plugin = WildFly::default();
+        plugin.update_queries(ROOT, &paths).unwrap();
+        assert_eq!(plugin.parsed_queries.len(), 1);
+
+        plugin
+            .handle(
+                LOGS,
+                ViewEvent::Message(r#"{"op":"clear","source":"queries"}"#.into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert!(plugin.parsed_queries.is_empty());
+
+        // The next poll re-parses the log (the list is empty): what was
+        // cleared must not come back.
+        plugin.poll_logs(ROOT).unwrap();
+        assert!(plugin.parsed_queries.is_empty());
+    }
+
+    #[test]
     fn missing_logs_are_an_empty_view_not_an_error() {
         let host = host();
         let mut plugin = WildFly::default();
@@ -2539,20 +3174,83 @@ mod tests {
     }
 
     #[test]
+    fn environment_field_adds_and_changes_variables() {
+        let host = host();
+        let mut plugin = WildFly::default();
+        plugin
+            .handle(
+                CONFIG,
+                ViewEvent::Field(
+                    "env".into(),
+                    "API_KEY=abc\nJBOSS_HOME=/opt/wildfly\n".into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let state = config::load(ROOT);
+        assert_eq!(
+            state.config.env.get("API_KEY").map(String::as_str),
+            Some("abc")
+        );
+        assert_eq!(
+            state.config.env.get("JBOSS_HOME").map(String::as_str),
+            Some("/opt/wildfly")
+        );
+    }
+
+    #[test]
+    fn choosing_an_imported_profile_switches_the_active_configuration() {
+        let host = host();
+        let mut state = config::load(ROOT);
+        let mut fab = config::Profile {
+            name: "Example Dev".into(),
+            source: ".idea/workspace.xml".into(),
+            ..config::Profile::default()
+        };
+        fab.config.server_config = "standalone-dev.xml".into();
+        fab.config.env.insert("API_KEY".into(), "dev".into());
+        let mut hcpa = config::Profile {
+            name: "Example Prod".into(),
+            source: ".idea/workspace.xml".into(),
+            ..config::Profile::default()
+        };
+        hcpa.config.server_config = "standalone-prod.xml".into();
+        hcpa.config.env.insert("API_KEY".into(), "prod".into());
+        state.remember_profile(fab);
+        state.remember_profile(hcpa);
+        state.activate_profile("Example Dev");
+        config::save(ROOT, &state).unwrap();
+
+        host.answer_next_prompt(Some(&["Example Prod"]));
+        let mut plugin = WildFly::default();
+        plugin
+            .run_command("choose-profile", &host.invocation(), None)
+            .unwrap();
+        let state = config::load(ROOT);
+        assert_eq!(state.active_profile.as_deref(), Some("Example Prod"));
+        assert_eq!(state.config.server_config, "standalone-prod.xml");
+        assert_eq!(
+            state.config.env.get("API_KEY").map(String::as_str),
+            Some("prod")
+        );
+        assert_eq!(state.profiles.len(), 2, "both configurations are kept");
+    }
+
+    #[test]
     fn sample_queries_exercise_binding_and_jpql_conversion() {
         let _host = openidea_plugin::mock::MockHost::install();
         let parsed = queries::parse_queries(SAMPLE_QUERIES);
         assert!(parsed.len() >= 8, "only {} queries parsed", parsed.len());
         assert_eq!(parsed[0].binds.len(), 2);
         let bound = queries::bind_query(&parsed[0]);
-        assert!(bound.contains("'bruno'"), "{bound}");
+        assert!(bound.contains("'example'"), "{bound}");
         assert!(bound.contains("=1"), "{bound}"); // BOOLEAN true -> 1
         let insert = parsed.iter().find(|q| q.sql.starts_with("insert")).unwrap();
         let inserted = queries::bind_query(insert);
         assert!(inserted.contains("'O''Brien'"), "{inserted}");
         assert!(inserted.contains("NULL"), "{inserted}");
         let jpql = parsed.iter().find(|q| q.sql.contains(":name")).unwrap();
-        assert!(queries::bind_query(jpql).contains("'bruno'"));
+        assert!(queries::bind_query(jpql).contains("'example'"));
         assert!(queries::bind_query(jpql).contains("18"));
         let native = queries::to_native(&jpql.sql);
         assert!(native.converted);
@@ -2735,6 +3433,12 @@ mod tests {
         };
         assert!(page.contains(r#""Refresh":"Atualizar""#), "{page}");
         assert!(page.contains("data-i18n"), "{page}");
+    }
+
+    #[test]
+    fn run_configuration_markers_cover_intellij_multi_module_projects() {
+        let manifest = include_str!("../plugin.toml");
+        assert!(manifest.contains(r#"".idea/workspace.xml","#));
     }
 
     #[test]

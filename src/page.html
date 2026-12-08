@@ -215,7 +215,7 @@
     $(id).onchange = sendFilter;
     if (id === "text" || id === "term") $(id).oninput = () => { clearTimeout(window._wfFilter); window._wfFilter = setTimeout(sendFilter, 250); };
   });
-  $("clear").onclick = () => { post({ op: "clear" }); };
+  $("clear").onclick = () => { post({ op: "clear", source: tab }); };
   $("tail").onclick = () => post({ op: "tail", source: tab === "queries-log" ? "queries.log" : "server.log" });
 
   openidea.onMessage((raw) => {
@@ -227,6 +227,18 @@
         store["queries-log"] = [];
         render();
         break;
+      case "cleared": {
+        // Only the tab that was selected when Clear was pressed.
+        if (message.source === "queries") {
+          queries = [];
+          if (tab === "queries") renderQueries();
+        } else {
+          const key = message.source === "server.log" ? "server" : "queries-log";
+          store[key] = [];
+          if (tab === key) render();
+        }
+        break;
+      }
       case "lines": {
         const key = message.source === "server.log" ? "server" : "queries-log";
         const list = store[key];

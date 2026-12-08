@@ -36,10 +36,15 @@ required = [
   "process:java",
   "process:curl",
   "process:unzip",
+  "process:mvn",        # imported IntelliJ "Before launch" Maven tasks
 ]
 optional = [
   "net:api.github.com", # live list of WildFly releases (built-in catalogue otherwise)
+  "fs.read:~",          # list every standalone*.xml profile and read logs of an external install
+  "fs.read:/media",     # the same when an installation is symlinked to a mounted disk
   "process:tail",       # native `tail -f` log tabs
+  "process:cp",         # copy JBOSS_HOME / deploy to an external install (Unix)
+  "process:robocopy",   # the same on Windows
   "clipboard",          # copy bound/native queries
   "project.write",      # export the IntelliJ .run configuration (only .run/WildFly.run.xml)
 ]
@@ -177,6 +182,11 @@ title = "WildFly: Export IntelliJ settings (.run)"
 category = "WildFly"
 
 [[contributes.commands]]
+id = "choose-profile"
+title = "WildFly: Choose configuration (imported from IntelliJ)"
+category = "WildFly"
+
+[[contributes.commands]]
 id = "choose-server-config"
 title = "WildFly: Choose server profile (standalone*.xml)"
 category = "WildFly"
@@ -229,6 +239,10 @@ command = "export-idea"
 
 [[contributes.menus]]
 menu = "tools"
+command = "choose-profile"
+
+[[contributes.menus]]
+menu = "tools"
 command = "choose-server-config"
 
 [[contributes.statusBar]]
@@ -238,7 +252,17 @@ tooltip = "WildFly: server status"
 command = "overview"
 
 [[contributes.runConfigurations]]
-files = ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "build.xml", "wildfly.json", ".wildfly"]
+files = [
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "settings.gradle",
+  "settings.gradle.kts",
+  "build.xml",
+  "wildfly.json",
+  ".wildfly",
+  ".idea/workspace.xml",
+]
 
 [contributes.settings]
 schema = "settings.schema.json"

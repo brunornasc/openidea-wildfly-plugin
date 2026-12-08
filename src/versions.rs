@@ -190,6 +190,13 @@ pub fn installed(paths: &Paths) -> bool {
     installation_problem(paths).is_none()
 }
 
+/// Whether a launch can use `paths`. An external installation is trusted:
+/// inspecting it with `fs::stat` may need a grant the plugin does not have,
+/// and the server process itself reports a bad path.
+pub fn available(paths: &Paths) -> bool {
+    paths.external || installed(paths)
+}
+
 /// Why the install is considered incomplete, or `None` when it is complete.
 /// Used both by `install()` (to fail loudly) and by the overview (to explain
 /// a "not installed" label instead of leaving the user guessing).
@@ -305,6 +312,12 @@ pub fn install(root: &str, version: &str, paths: &Paths, task: &Task) -> Result<
     if installed(paths) {
         return Ok(());
     }
+    if paths.external {
+        return Err(Error::Failed(i18n::tf(
+            "This project is configured to use the existing WildFly installation at {path}. Change the installation path in the configuration (or re-import .idea) to use a plugin-managed download.",
+            &[("path", &paths.home)],
+        )));
+    }
     let zip = match zip_source(root, paths) {
         Some(zip) => zip,
         None => {
@@ -349,7 +362,104 @@ pub fn install_local(
     paths: &Paths,
     task: &Task,
 ) -> Result<(), Error> {
+    if paths.external {
+        return Err(Error::Failed(i18n::tf(
+            "This project is configured to use the existing WildFly installation at {path}; a local ZIP would not replace it. Clear the installation path in the configuration first.",
+            &[("path", &paths.home)],
+        )));
+    }
     extract(root, version, zip, paths, task)
+}
+
+/// Copies an existing WildFly installation into this project's private data
+/// directory. Uses `cp -a` on Unix and `robocopy` on Windows: both run through
+/// the normal `process:*` grants, so no `fs.read` grant is needed for a
+/// directory outside the project.
+#[allow(dead_code)]
+pub fn copy_home(
+    paths: &Paths,
+    source: &str,
+    server: &config::Config,
+    windows: bool,
+    task: &Task,
+) -> Result<(), Error> {
+    if paths.external {
+        return Err(Error::Failed(i18n::t(
+            "Clear the existing installation path before copying a distribution into the project.",
+        )));
+    }
+    if task.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let source = source.trim_end_matches(['/', '\\']);
+    if source.is_empty() {
+        return Err(Error::Invalid(i18n::t(
+            "No WildFly installation directory given.",
+        )));
+    }
+    if installed(paths) {
+        return Ok(());
+    }
+    task.report(
+        0,
+        Some(1),
+        Some(&i18n::tf(
+            "Copying WildFly from {source}",
+            &[("source", source)],
+        )),
+    );
+    let (program, args, success_range) = if windows {
+        (
+            "robocopy",
+            vec![
+                source.to_owned(),
+                paths.home.clone(),
+                "/E".into(),
+                "/NFL".into(),
+                "/NDL".into(),
+                "/NJH".into(),
+                "/NJS".into(),
+            ],
+            true,
+        )
+    } else {
+        (
+            "cp",
+            vec!["-a".into(), format!("{source}/."), paths.home.clone()],
+            false,
+        )
+    };
+    let out = host::run_command(&Command::new(program).args(args), None, None)?;
+    let ok = if success_range {
+        out.status.is_some_and(|status| (0..8).contains(&status))
+    } else {
+        out.status == Some(0)
+    };
+    if !ok {
+        return Err(Error::Failed(format!(
+            "{} {}",
+            i18n::tf(
+                "Could not copy the WildFly installation from {source}.",
+                &[("source", source)]
+            ),
+            first_line(&out.stderr)
+        )));
+    }
+    if let Some(missing) = installation_problem(paths) {
+        return Err(Error::Failed(i18n::tf(
+            "Copy finished but {missing} is missing in {path}.",
+            &[("missing", &missing), ("path", &paths.home)],
+        )));
+    }
+    let _ = enable_queries_log(paths, server);
+    let _ = host::fs::write_file(&paths.queries_log, "");
+    task.report(1, Some(1), Some(&i18n::t("WildFly installation copied.")));
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_owned()
 }
 
 /// Adds a `queries.log` handler and the Hibernate SQL/bind loggers to the
@@ -613,11 +723,15 @@ fn check(out: openidea_plugin::ProcessOutput, program: &str) -> Result<(), Error
             "unzip could not create the extraction directory. Its parent must exist; check the plugin data directory permissions.",
         )));
     }
+    let status = out
+        .status
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "?".to_owned());
     Err(Error::Failed(i18n::tf(
-        "{program} failed (status {status:?}): {detail}",
+        "{program} failed (status {status}): {detail}",
         &[
-            ("program", &program),
-            ("status", &format!("{:?}", out.status)),
+            ("program", program),
+            ("status", &status),
             ("detail", &detail),
         ],
     )))

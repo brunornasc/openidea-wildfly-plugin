@@ -245,9 +245,9 @@ pub fn clean_line(raw: &str) -> String {
     without_prefix
 }
 
-/// `binding parameter [1] as [VARCHAR] - [bruno]` (Hibernate 5) and
-/// `binding parameter (1: VARCHAR) <- [bruno]` (Hibernate 6), plus named
-/// parameters such as `binding parameter (:name: VARCHAR) <- [bruno]`.
+/// `binding parameter [1] as [VARCHAR] - [example]` (Hibernate 5) and
+/// `binding parameter (1: VARCHAR) <- [example]` (Hibernate 6), plus named
+/// parameters such as `binding parameter (:name: VARCHAR) <- [example]`.
 pub fn bind_line(clean: &str) -> Option<BindValue> {
     let lower = clean.to_ascii_lowercase();
     if !lower.contains("binding parameter") && !lower.contains("bind value") {
@@ -271,9 +271,9 @@ fn bracketed(text: &str, from: usize) -> Option<(String, usize)> {
 
 /// Reads the parameter index/name and its type from a bind line.
 ///
-/// - Hibernate 5: `binding parameter [1] as [VARCHAR] - [bruno]`
-/// - Hibernate 6 positional: `binding parameter (1: VARCHAR) <- [bruno]`
-/// - Hibernate 6 named: `binding parameter (:name: VARCHAR) <- [bruno]`
+/// - Hibernate 5: `binding parameter [1] as [VARCHAR] - [example]`
+/// - Hibernate 6 positional: `binding parameter (1: VARCHAR) <- [example]`
+/// - Hibernate 6 named: `binding parameter (:name: VARCHAR) <- [example]`
 fn bind_header(clean: &str) -> (usize, Option<String>, String) {
     // Hibernate 6 first: the `(...)` form also carries named parameters,
     // which the old `[...]` probe could not see at all.
@@ -644,7 +644,7 @@ mod tests {
 
     const HIBERNATE_5: &str = "\
 Hibernate: select user0_.id, user0_.name from users user0_ where user0_.name=? and user0_.age>?
-binding parameter [1] as [VARCHAR] - [bruno]
+binding parameter [1] as [VARCHAR] - [example]
 binding parameter [2] as [INTEGER] - [30]
 Hibernate: insert into users (name, age) values (?, ?)
 binding parameter [1] as [VARCHAR] - [O'Brien]
@@ -653,15 +653,15 @@ binding parameter [2] as [INTEGER] - [null]
 
     const HIBERNATE_6: &str = "\
 2026-11-25 10:15:31,001 DEBUG [org.hibernate.SQL] (default task-1) select u1_0.id,u1_0.name from users u1_0 where u1_0.name=?
-2026-11-25 10:15:31,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (1: VARCHAR) <- [bruno]
+2026-11-25 10:15:31,002 TRACE [org.hibernate.orm.jdbc.bind] (default task-1) binding parameter (1: VARCHAR) <- [example]
 ";
 
     #[test]
     fn hibernate_6_named_binds_are_parsed() {
-        let bind = bind_line("binding parameter (:name: VARCHAR) <- [bruno]").unwrap();
+        let bind = bind_line("binding parameter (:name: VARCHAR) <- [example]").unwrap();
         assert_eq!(bind.name.as_deref(), Some("name"));
         assert_eq!(bind.type_hint, "VARCHAR");
-        assert_eq!(bind.value, "bruno");
+        assert_eq!(bind.value, "example");
         let positional = bind_line("binding parameter (2: BOOLEAN) <- [true]").unwrap();
         assert_eq!(positional.index, 2);
         assert_eq!(positional.type_hint, "BOOLEAN");
@@ -675,10 +675,10 @@ binding parameter [2] as [INTEGER] - [null]
         assert_eq!(five[0].binds.len(), 2);
         assert_eq!(five[0].binds[0].index, 1);
         assert_eq!(five[0].binds[0].type_hint, "VARCHAR");
-        assert_eq!(five[0].binds[0].value, "bruno");
+        assert_eq!(five[0].binds[0].value, "example");
         let six = parse_queries(HIBERNATE_6);
         assert_eq!(six.len(), 1);
-        assert_eq!(six[0].binds[0].value, "bruno");
+        assert_eq!(six[0].binds[0].value, "example");
         assert_eq!(six[0].binds[0].type_hint, "VARCHAR");
     }
 
@@ -747,7 +747,7 @@ binding parameter [1] as [BIGINT] - [7]
         let five = parse_queries(HIBERNATE_5);
         assert_eq!(
             bind_query(&five[0]),
-            "select user0_.id, user0_.name from users user0_ where user0_.name='bruno' and user0_.age>30"
+            "select user0_.id, user0_.name from users user0_ where user0_.name='example' and user0_.age>30"
         );
         assert_eq!(
             bind_query(&five[1]),
@@ -763,7 +763,7 @@ binding parameter [1] as [BIGINT] - [7]
                 BindValue {
                     name: Some("name".into()),
                     type_hint: "VARCHAR".into(),
-                    value: "bruno".into(),
+                    value: "example".into(),
                     ..BindValue::default()
                 },
                 BindValue {
@@ -777,7 +777,7 @@ binding parameter [1] as [BIGINT] - [7]
         };
         assert_eq!(
             bind_query(&query),
-            "select u.name from User u where u.name='bruno' and u.age>18"
+            "select u.name from User u where u.name='example' and u.age>18"
         );
     }
 

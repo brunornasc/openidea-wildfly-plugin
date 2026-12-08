@@ -6,15 +6,16 @@
 //! (`<component name="ProjectRunConfigurationManager">`). OpenIDEA's own
 //! JetBrains importer deliberately skips that type, so this plugin reads it.
 //!
-//! Only JVM/startup settings are imported. Paths, credentials, JDKs and the
-//! application-server installation itself are NOT reused: this plugin keeps
-//! its own isolated distribution per project. The import is always previewed
-//! and confirmed by the user, never applied silently.
+//! The import reuses the existing WildFly installation IntelliJ was pointed
+//! at, including its environment variables and custom `standalone*.xml`
+//! profiles, so "Import .idea and Run" works without a fresh download. Several
+//! configurations are kept side by side and can be switched later. The import
+//! is always previewed and confirmed by the user, never applied silently.
 
 use crate::config::{self, Config};
 use crate::i18n;
 use openidea_plugin::Error;
-use openidea_plugin::host::Project;
+use openidea_plugin::host::{self, Project};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use std::collections::BTreeMap;
@@ -30,9 +31,14 @@ pub struct Import {
     pub config: Config,
     /// Artifact to deploy, when IDEA declared one.
     pub artifact: Option<String>,
+    /// Exact artifact path declared in the deployment entry, when present.
+    pub artifact_path: Option<String>,
     /// Every artifact name found in the run configuration and in
     /// `.idea/artifacts/*.xml`; kept as deploy candidates.
     pub artifacts: Vec<String>,
+    /// Existing WildFly/JBoss home detected from JBOSS_HOME, the startup
+    /// script or the log paths. The user chooses whether to use or copy it.
+    pub jboss_home: Option<String>,
     /// Human-readable list of what was recognised (shown before applying).
     pub found: Vec<String>,
     /// Things that were noticed but deliberately not imported.
@@ -200,34 +206,259 @@ fn configurations<'a>(doc: &'a El, out: &mut Vec<&'a El>) {
 #[derive(Debug, Default)]
 struct Raw {
     name: String,
+    /// Options declared directly on the configuration (not in wrappers).
     options: BTreeMap<String, String>,
     values: Vec<String>,
     artifacts: Vec<String>,
+    artifact_path: Option<String>,
+    env: BTreeMap<String, String>,
+    before_launch: Vec<config::LaunchStep>,
+    jboss_home: Option<String>,
+    vm: String,
+    program: String,
 }
 
-fn raw(configuration: &El) -> Raw {
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn option_value<'a>(el: &'a El, name: &str) -> Option<&'a str> {
+    el.children.iter().find_map(|child| {
+        (local_name(&child.name) == "option" && child.attr("name") == Some(name))
+            .then(|| child.attr("value"))
+            .flatten()
+    })
+}
+
+fn collect_named<'a>(el: &'a El, name: &str, out: &mut Vec<&'a El>) {
+    for child in &el.children {
+        if local_name(&child.name) == name {
+            out.push(child);
+        }
+        collect_named(child, name, out);
+    }
+}
+
+/// `$USER_HOME$` is not a shell variable; expand it when the process happens to
+/// expose HOME/USERPROFILE, and keep `~` as a portable fallback the IDE's
+/// directory picker understands.
+fn user_home() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .filter(|home| !home.trim().is_empty())
+}
+
+fn expand_user(value: &str) -> String {
+    match user_home() {
+        Some(home) => value.replace("$USER_HOME$", home.trim_end_matches(['/', '\\'])),
+        None => value.replace("$USER_HOME$", "~"),
+    }
+}
+
+fn has_tilde(value: &str) -> bool {
+    value == "~"
+        || value.starts_with("~/")
+        || value.starts_with("~\\")
+        || value.contains("~/")
+        || value.contains("~\\")
+}
+
+/// Expands a `~` path prefix. Maven goals keep the settings file after other
+/// arguments (`-s ~/.m2/settings.xml`), so replace it anywhere, not only at 0.
+fn expand_tilde(value: &str, home: &str) -> String {
+    let home = home.trim_end_matches(['/', '\\']);
+    if value == "~" {
+        return home.to_owned();
+    }
+    value
+        .replace("~/", &format!("{home}/"))
+        .replace("~\\", &format!("{home}\\"))
+}
+
+/// Infers WildFly's home from a script (`…/bin/standalone.sh`) or a log path
+/// (`…/standalone/log/server.log`).
+fn home_from_path(path: &str) -> Option<String> {
+    let path = expand_user(path);
+    let normalized = path.replace('\\', "/");
+    for marker in ["/bin/standalone.sh", "/bin/standalone.bat"] {
+        if let Some(home) = normalized.strip_suffix(marker)
+            && !home.is_empty()
+        {
+            return Some(home.to_owned());
+        }
+    }
+    for marker in [
+        "/standalone/log/server.log",
+        "/standalone/log/queries.log",
+        "/standalone/log",
+    ] {
+        if let Some(home) = normalized.strip_suffix(marker)
+            && !home.is_empty()
+        {
+            return Some(home.to_owned());
+        }
+    }
+    None
+}
+
+fn raw(configuration: &El, root: &str) -> Raw {
     let mut out = Raw {
         name: configuration.attr("name").unwrap_or_default().to_owned(),
         ..Raw::default()
     };
+    for child in &configuration.children {
+        let name = local_name(&child.name);
+        if name == "option" {
+            let key = child.attr("name").unwrap_or_default().to_owned();
+            let value = child.attr("value").unwrap_or_default().to_owned();
+            if !key.is_empty() && !value.is_empty() {
+                out.options.insert(key, value);
+            }
+        }
+    }
+
     let mut descendants = Vec::new();
     configuration.descendants(&mut descendants);
     for el in descendants {
-        if el.name == "option" {
-            let name = el.attr("name").unwrap_or_default().to_owned();
-            let value = el.attr("value").unwrap_or_default().to_owned();
-            if !name.is_empty() && !value.is_empty() {
-                out.options.insert(name, value.clone());
-                out.values.push(value);
+        let name = local_name(&el.name);
+        if name == "option" {
+            if let Some(value) = el.attr("value").filter(|v| !v.is_empty()) {
+                out.values.push(value.to_owned());
             }
-        } else if el.name == "artifact" || el.name == "deployment" {
+        } else if name == "deployment" {
             if let Some(name) = el.attr("name") {
                 out.artifacts.push(name.to_owned());
             }
+            let mut files = Vec::new();
+            collect_named(el, "file", &mut files);
+            for file in files {
+                if let Some(path) = file.attr("path").filter(|p| !p.trim().is_empty()) {
+                    let expanded = idea_path(path, root);
+                    let base = expanded.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
+                    if let Some(name) = artifact_name(&base) {
+                        out.artifacts.push(name);
+                    }
+                    out.artifact_path.get_or_insert(expanded);
+                }
+            }
+        } else if name == "artifact"
+            && let Some(name) = el.attr("name")
+        {
+            out.artifacts.push(name.to_owned());
         }
-        if let Some(value) = el.attr("value") {
-            out.values.push(value.to_owned());
+    }
+
+    // Environment variables are stored in sibling <EnvironmentVariables>
+    // blocks, once per Run/Debug wrapper. Merge by name (same values in IDEA).
+    let mut environments = Vec::new();
+    collect_named(configuration, "EnvironmentVariables", &mut environments);
+    for env in environments {
+        let Some(name) = option_value(env, "NAME").filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let value = option_value(env, "VALUE").unwrap_or_default();
+        out.env
+            .insert(name.to_owned(), expand_user(&idea_path(value, root)));
+    }
+
+    // IntelliJ stores "Before launch" Maven tasks as enabled option attributes.
+    let mut options = Vec::new();
+    collect_named(configuration, "option", &mut options);
+    for option in &options {
+        if option.attr("name") == Some("DEBUG_PORT")
+            && let Some(value) = option.attr("value").filter(|v| !v.is_empty())
+        {
+            out.options.insert("DEBUG_PORT".into(), value.to_owned());
         }
+    }
+    for option in options {
+        if option.attr("name") != Some("Maven.BeforeRunTask") {
+            continue;
+        }
+        let file = option
+            .attr("file")
+            .map(|f| expand_user(&idea_path(f, root)))
+            .unwrap_or_default();
+        let goals = option.attr("goal").map(expand_user).unwrap_or_default();
+        if file.is_empty() && goals.is_empty() {
+            continue;
+        }
+        out.before_launch.push(config::LaunchStep {
+            enabled: option.attr("enabled") != Some("false"),
+            file,
+            goals,
+        });
+    }
+
+    // JBOSS_HOME, the first startup script and any log path all identify the
+    // installation IDEA was using.
+    if let Some(home) = out
+        .options
+        .get("JBOSS_HOME")
+        .map(|value| expand_user(&idea_path(value, root)))
+        .filter(|value| !value.trim().is_empty())
+    {
+        out.jboss_home = Some(home.trim_end_matches(['/', '\\']).to_owned());
+    }
+    let mut wrappers = Vec::new();
+    collect_named(configuration, "ConfigurationWrapper", &mut wrappers);
+    let mut wrapper_vm = Vec::new();
+    for wrapper in wrappers {
+        let runner = wrapper.attr("RunnerId").unwrap_or_default();
+        let mut startups = Vec::new();
+        collect_named(wrapper, "STARTUP", &mut startups);
+        for startup in startups {
+            let use_default = option_value(startup, "USE_DEFAULT") == Some("true");
+            let script = option_value(startup, "SCRIPT").unwrap_or_default();
+            if out.jboss_home.is_none() {
+                out.jboss_home = home_from_path(script);
+            }
+            if !use_default {
+                // JVM options come from the Run wrapper; Program arguments
+                // also carry the Debug wrapper's bind address, which the
+                // plugin uses for both Run and Debug.
+                if runner == "Run"
+                    && let Some(vm) =
+                        option_value(startup, "VM_PARAMETERS").filter(|v| !v.trim().is_empty())
+                {
+                    wrapper_vm.push(vm.to_owned());
+                }
+                if let Some(program) = option_value(startup, "PROGRAM_PARAMETERS") {
+                    out.program.push(' ');
+                    out.program.push_str(program);
+                }
+            }
+        }
+    }
+    let mut logs = Vec::new();
+    collect_named(configuration, "log_file", &mut logs);
+    for log in logs {
+        if out.jboss_home.is_none()
+            && let Some(path) = log.attr("path")
+        {
+            out.jboss_home = home_from_path(path);
+        }
+    }
+
+    if let Some(vm) = out
+        .options
+        .get("COMMON_VM_ARGUMENTS")
+        .or_else(|| out.options.get("VM_PARAMETERS"))
+        .or_else(|| out.options.get("VM_OPTIONS"))
+        .or_else(|| out.options.get("SCRIPT_PARAMETERS"))
+        .cloned()
+    {
+        out.vm = vm;
+    }
+    if !wrapper_vm.is_empty() {
+        if !out.vm.is_empty() {
+            out.vm.push(' ');
+        }
+        out.vm.push_str(&wrapper_vm.join(" "));
+    }
+    if let Some(program) = out.options.get("PROGRAM_PARAMETERS").cloned() {
+        out.program = format!("{program} {}", out.program);
     }
     out
 }
@@ -304,14 +535,24 @@ fn token_value(token: &str, prefix: &str) -> Option<String> {
 
 /// Maps one IntelliJ `JBossConfiguration` into this plugin's `Config`.
 fn map(root: &str, source: &str, configuration: &El) -> Import {
-    let r = raw(configuration);
+    let r = raw(configuration, root);
     let mut config = Config::for_root(root);
     let mut found: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // Version: any value mentioning wildfly-X.Y.Z.Final (or a bare X.Y.Z).
-    let all_values = r.values.join(" ");
-    if let Some(version) = version_in(&all_values) {
+    // Version: the configuration name, JBOSS_HOME or the startup script. Do
+    // not scan every option value: bind addresses (10.52.141.55) and port
+    // numbers look like versions and used to override the default.
+    let version_hint = format!(
+        "{} {} {}",
+        r.name,
+        r.jboss_home.as_deref().unwrap_or_default(),
+        r.options
+            .get("JBOSS_HOME")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    );
+    if let Some(version) = version_in(&version_hint) {
         config.version = version.clone();
         found.push(i18n::tf("version {version}", &[("version", &version)]));
     }
@@ -336,20 +577,16 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
     }
 
     // VM options: memory, GC, port offset, ports, JDWP, extra -D/-XX flags.
-    let vm = r
-        .options
-        .get("VM_PARAMETERS")
-        .or_else(|| r.options.get("VM_OPTIONS"))
-        .or_else(|| r.options.get("SCRIPT_PARAMETERS"))
-        .cloned()
-        .unwrap_or_else(|| {
-            r.values
-                .iter()
-                .filter(|v| v.contains("-X") || v.contains("-D") || v.contains("jdwp"))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ")
-        });
+    let vm = if r.vm.trim().is_empty() {
+        r.values
+            .iter()
+            .filter(|v| v.contains("-X") || v.contains("-D") || v.contains("jdwp"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        r.vm.clone()
+    };
     let mut java_opts = Vec::new();
     // `-Djboss.http.port` / `-Djboss.management.http.port` are *base* ports:
     // export() writes them as effective-port minus offset, and launch applies
@@ -392,6 +629,14 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
             if let Ok(port) = value.parse::<u16>() {
                 base_management = Some(port);
             }
+        } else if let Some(value) = token_value(&token, "-Djboss.server.default.config=") {
+            config.server_config = value;
+            found.push(i18n::tf(
+                "server profile {profile}",
+                &[("profile", &config.server_config)],
+            ));
+        } else if let Some(value) = token_value(&token, "-Djboss.bind.address=") {
+            config.bind_address = value;
         } else if token.contains("jdwp") {
             if let Some(port) = last_digits(&token) {
                 config.debug_port = port;
@@ -410,26 +655,40 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
     }
 
     // Program parameters: `-c standalone-full.xml` selects the server profile,
-    // everything else stays as server arguments.
-    if let Some(program) = r.options.get("PROGRAM_PARAMETERS") {
-        let args = config::shell_words(program);
+    // `-b` sets the bind address, everything else stays as server arguments.
+    if !r.program.trim().is_empty() {
+        let args = config::shell_words(&r.program);
         let mut rest: Vec<String> = Vec::new();
+        let mut profile_from_program = false;
         let mut i = 0;
         while i < args.len() {
             let token = &args[i];
             if token == "-c" && i + 1 < args.len() {
                 config.server_config = args[i + 1].clone();
+                profile_from_program = true;
+                i += 2;
+                continue;
+            }
+            if (token == "-b" || token == "--bind-address") && i + 1 < args.len() {
+                config.bind_address = args[i + 1].clone();
+                found.push(i18n::tf(
+                    "bind address {address}",
+                    &[("address", &config.bind_address)],
+                ));
                 i += 2;
                 continue;
             }
             if let Some(name) = token.strip_prefix("--server-config=") {
                 config.server_config = name.to_owned();
+                profile_from_program = true;
+            } else if let Some(address) = token.strip_prefix("--bind-address=") {
+                config.bind_address = address.to_owned();
             } else {
                 rest.push(token.clone());
             }
             i += 1;
         }
-        if config.server_config != config::DEFAULT_SERVER_CONFIG {
+        if profile_from_program && config.server_config != config::DEFAULT_SERVER_CONFIG {
             found.push(i18n::tf(
                 "server profile {profile}",
                 &[("profile", &config.server_config)],
@@ -481,21 +740,54 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
         ));
     }
 
-    let artifacts: Vec<String> = r
-        .artifacts
-        .iter()
-        .filter_map(|a| artifact_name(a))
-        .collect();
+    let mut artifacts: Vec<String> = Vec::new();
+    for name in &r.artifacts {
+        if let Some(name) = artifact_name(name)
+            && !artifacts.contains(&name)
+        {
+            artifacts.push(name);
+        }
+    }
     let artifact = artifacts.first().cloned();
     if let Some(artifact) = &artifact {
         found.push(i18n::tf("artifact {artifact}", &[("artifact", artifact)]));
     }
-
-    if r.options.contains_key("JBOSS_HOME") || all_values.contains("wildfly-") {
-        warnings.push(i18n::t(
-            "JBOSS_HOME/installation path: the plugin uses its own distribution isolated per project",
+    if let Some(path) = &r.artifact_path {
+        found.push(i18n::tf("artifact path {path}", &[("path", path)]));
+    }
+    if let Some(home) = &r.jboss_home {
+        found.push(i18n::tf(
+            "existing WildFly installation {home}",
+            &[("home", home)],
         ));
     }
+    if !r.env.is_empty() {
+        found.push(i18n::tf(
+            "{count} environment variable(s)",
+            &[("count", &r.env.len().to_string())],
+        ));
+    }
+    if !r.before_launch.is_empty() {
+        found.push(i18n::tf(
+            "{count} before-launch step(s)",
+            &[("count", &r.before_launch.len().to_string())],
+        ));
+    }
+    config.env = r.env;
+    config.before_launch = r.before_launch;
+    // Use the installation IntelliJ itself was running: this is what makes
+    // "Import .idea and Run" work with an already-installed WildFly and its
+    // custom `standalone*.xml` profiles. JBOSS_HOME is also exported to the
+    // server process so scripts and tools that read it keep working.
+    if let Some(home) = &r.jboss_home {
+        config.home = home.clone();
+        config
+            .env
+            .entry("JBOSS_HOME".into())
+            .or_insert_with(|| home.clone());
+        found.push(i18n::tf("JBOSS_HOME {home}", &[("home", home)]));
+    }
+
     if r.options
         .keys()
         .any(|k| k.contains("JRE") || k.contains("SDK"))
@@ -521,7 +813,9 @@ fn map(root: &str, source: &str, configuration: &El) -> Import {
         name: r.name,
         config,
         artifact,
+        artifact_path: r.artifact_path,
         artifacts,
+        jboss_home: r.jboss_home,
         found,
         warnings,
     }
@@ -653,14 +947,133 @@ pub fn scan(project: &Project, root: &str) -> Result<Vec<Import>, Error> {
     Ok(out)
 }
 
-/// Applies an import to the project's stored state.
+fn into_profile(import: &Import) -> config::Profile {
+    config::Profile {
+        name: import.name.clone(),
+        source: import.source.clone(),
+        config: import.config.clone(),
+        artifact: import.artifact.clone(),
+        artifact_path: import.artifact_path.clone(),
+        artifacts: import.artifacts.clone(),
+    }
+}
+
+/// Applies a single import to the project's stored state.
+#[allow(dead_code)]
 pub fn apply(root: &str, import: &Import) -> Result<(), Error> {
+    apply_many(root, std::slice::from_ref(import), &import.name)
+}
+
+/// Saves every discovered configuration as a selectable profile and makes
+/// `active` the one currently in use. All profiles survive the import, so the
+/// user can switch between them later without re-importing.
+pub fn apply_many(root: &str, imports: &[Import], active: &str) -> Result<(), Error> {
     let mut state = config::load(root);
-    state.config = import.config.clone();
-    state.artifact = import.artifact.clone();
-    state.artifact_candidates = import.artifacts.clone();
+    for import in imports {
+        state.remember_profile(into_profile(import));
+    }
     state.idea_imported = true;
+    if !state.activate_profile(active)
+        && let Some(first) = imports.first()
+    {
+        state.activate_profile(&first.name);
+    }
     config::save(root, &state)
+}
+
+/// Replaces `~` paths that stayed unresolved because the plugin's WASI exposes
+/// no `HOME`. Java and the host's process API do not expand `~`, so an imported
+/// script (`$USER_HOME$/programas/wildfly/bin/standalone.sh`) or Maven goal
+/// (`-s ~/.m2/settings.xml`) needs a real path before it can run. The user
+/// picks their home folder once; every `~` path is expanded with it, including
+/// symlinked installation directories.
+pub fn resolve_user_paths(imports: &mut [Import]) -> Result<(), Error> {
+    let needs_home = imports.iter().any(|import| {
+        import.jboss_home.as_deref().is_some_and(has_tilde)
+            || has_tilde(&import.config.home)
+            || import.artifact_path.as_deref().is_some_and(has_tilde)
+            || import.config.env.values().any(|value| has_tilde(value))
+            || import
+                .config
+                .before_launch
+                .iter()
+                .any(|step| has_tilde(&step.file) || has_tilde(&step.goals))
+    });
+    if !needs_home {
+        return Ok(());
+    }
+    let Some(picked) = host::pick_directory(&i18n::t("User home folder ($USER_HOME$ / ~)"), None)?
+    else {
+        return Ok(());
+    };
+    let home = picked.trim_end_matches(['/', '\\']).to_owned();
+    if home.is_empty() {
+        return Ok(());
+    }
+    for import in imports {
+        if let Some(raw) = import.jboss_home.clone() {
+            let expanded = expand_tilde(&raw, &home);
+            if expanded != raw {
+                import.jboss_home = Some(expanded.clone());
+                import.config.home = expanded.clone();
+                import
+                    .config
+                    .env
+                    .insert("JBOSS_HOME".into(), expanded.clone());
+                for text in &mut import.found {
+                    *text = text.replace(&raw, &expanded);
+                }
+            }
+        }
+        import.config.home = expand_tilde(&import.config.home, &home);
+        if let Some(path) = import.artifact_path.take() {
+            import.artifact_path = Some(expand_tilde(&path, &home));
+        }
+        for value in import.config.env.values_mut() {
+            *value = expand_tilde(value, &home);
+        }
+        for step in &mut import.config.before_launch {
+            step.file = expand_tilde(&step.file, &home);
+            step.goals = expand_tilde(&step.goals, &home);
+        }
+        for text in &mut import.found {
+            *text = expand_tilde(text, &home);
+        }
+    }
+    Ok(())
+}
+
+/// The configuration IntelliJ marks as selected in its RunManager
+/// (`RunManager selected="JBoss/WildFly Server.Wildfly Dev"`).
+pub fn selected_name(project: &Project) -> Option<String> {
+    for source in sources(project) {
+        let Ok(text) = project.read_file(&source) else {
+            continue;
+        };
+        if !text.contains("RunManager") {
+            continue;
+        }
+        let doc = parse(&text);
+        let mut elements = Vec::new();
+        doc.descendants(&mut elements);
+        for el in elements {
+            if el.name != "component" || el.attr("name") != Some("RunManager") {
+                continue;
+            }
+            let Some(selected) = el.attr("selected").filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            // IntelliJ prefixes the run configuration name with the factory
+            // (`JBoss/WildFly Server.`, `JBoss Server.`, …).
+            let name = selected
+                .split_once('.')
+                .filter(|(prefix, _)| prefix.contains("JBoss") || prefix.contains("WildFly"))
+                .map(|(_, name)| name)
+                .unwrap_or(selected);
+            return Some(name.trim().to_owned());
+        }
+    }
+    None
 }
 
 // --------------------------------------------------------------------------- export
@@ -702,19 +1115,65 @@ pub fn export(project: &Project, root: &str, state: &config::State) -> Result<St
         vm.push(c.java_opts.trim().to_owned());
     }
     let mut program = vec!["-c".to_owned(), c.server_config.clone()];
+    if !c.bind_address.trim().is_empty() {
+        program.push("-b".to_owned());
+        program.push(c.bind_address.trim().to_owned());
+    }
     program.extend(config::shell_words(&c.server_args));
     let artifact = state
         .artifact
         .clone()
         .or_else(|| state.artifact_candidates.first().cloned());
-    let deployment = artifact
-        .map(|name| {
+    let before_launch: String = c
+        .before_launch
+        .iter()
+        .map(|step| {
             format!(
-                "    <deployment><artifact name=\"{}\" /></deployment>\n",
-                xml_escape(&name)
+                "      <option name=\"Maven.BeforeRunTask\" enabled=\"{enabled}\" file=\"{file}\" goal=\"{goals}\" />\n",
+                enabled = step.enabled,
+                file = xml_escape(&step.file),
+                goals = xml_escape(&step.goals),
             )
         })
-        .unwrap_or_default();
+        .collect();
+    let method = if before_launch.is_empty() {
+        "    <method v=\"2\" />\n".to_owned()
+    } else {
+        format!("    <method v=\"2\">\n{before_launch}    </method>\n")
+    };
+    let environment: String = c
+        .env
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "      <EnvironmentVariables>\n        <option name=\"NAME\" value=\"{name}\" />\n        <option name=\"VALUE\" value=\"{value}\" />\n      </EnvironmentVariables>\n",
+                name = xml_escape(name),
+                value = xml_escape(value),
+            )
+        })
+        .collect();
+    let environment = if environment.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "    <ConfigurationWrapper VM_VAR=\"JAVA_OPTS\" RunnerId=\"Run\">\n      <option name=\"USE_ENV_VARIABLES\" value=\"true\" />\n{environment}    </ConfigurationWrapper>\n"
+        )
+    };
+    let deployment = if let Some(path) = state.artifact_path.clone() {
+        format!(
+            "    <deployment><file path=\"{}\" /></deployment>\n",
+            xml_escape(&path)
+        )
+    } else {
+        artifact
+            .map(|name| {
+                format!(
+                    "    <deployment><artifact name=\"{}\" /></deployment>\n",
+                    xml_escape(&name)
+                )
+            })
+            .unwrap_or_default()
+    };
     let xml = format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -727,7 +1186,8 @@ pub fn export(project: &Project, root: &str, state: &config::State) -> Result<St
             "    <option name=\"PORT\" value=\"{}\" />\n",
             "    <option name=\"PORT_OFFSET\" value=\"{}\" />\n",
             "{}",
-            "    <method v=\"2\" />\n",
+            "{}",
+            "{}",
             "  </configuration>\n",
             "</component>\n"
         ),
@@ -738,6 +1198,8 @@ pub fn export(project: &Project, root: &str, state: &config::State) -> Result<St
         c.debug_port,
         c.port_offset,
         deployment,
+        method,
+        environment,
     );
     project.write_file(EXPORT_PATH, &xml)?;
     Ok(EXPORT_PATH.to_owned())
@@ -783,7 +1245,11 @@ mod tests {
         assert_eq!(import.config.server_args, "");
         assert_eq!(import.config.java_opts, "-Dmy.flag=1");
         assert_eq!(import.artifact.as_deref(), Some("app.war"));
-        assert!(!import.warnings.is_empty());
+        assert_eq!(
+            import.jboss_home.as_deref(),
+            Some("/proj/wildfly-37.0.1.Final")
+        );
+        assert!(import.warnings.is_empty());
     }
 
     #[test]
@@ -913,7 +1379,14 @@ mod tests {
         state.config.http_port = 8180;
         state.config.management_port = 10090;
         state.config.server_config = "standalone-full.xml".into();
-        state.config.server_args = "-b 127.0.0.1".into();
+        state.config.bind_address = "127.0.0.1".into();
+        state.config.server_args = "--debug".into();
+        state.config.env.insert("API_KEY".into(), "a&b".into());
+        state.config.before_launch.push(config::LaunchStep {
+            enabled: true,
+            file: "/proj/app/pom.xml".into(),
+            goals: "clean package -DskipTests".into(),
+        });
         state.artifact = Some("app.war".into());
         state.artifact_candidates = vec!["app.war".into(), "web.war".into()];
         let path = export(&project, "/proj", &state).unwrap();
@@ -940,7 +1413,18 @@ mod tests {
             "export writes base 9990; import must add the offset once"
         );
         assert_eq!(back.config.server_config, "standalone-full.xml");
-        assert_eq!(back.config.server_args, "-b 127.0.0.1");
+        assert_eq!(back.config.bind_address, "127.0.0.1");
+        assert_eq!(back.config.server_args, "--debug");
+        assert_eq!(
+            back.config.env.get("API_KEY").map(String::as_str),
+            Some("a&b")
+        );
+        assert_eq!(back.config.before_launch.len(), 1);
+        assert_eq!(back.config.before_launch[0].file, "/proj/app/pom.xml");
+        assert_eq!(
+            back.config.before_launch[0].goals,
+            "clean package -DskipTests"
+        );
         assert_eq!(back.artifact.as_deref(), Some("app.war"));
     }
 
@@ -986,5 +1470,190 @@ mod tests {
     #[test]
     fn exported_xml_escapes_special_characters() {
         assert_eq!(xml_escape("a&b\"<c>"), "a&amp;b&quot;&lt;c&gt;");
+    }
+
+    const TWO_CONFIGS_XML: &str = r##"<project>
+  <component name="RunManager" selected="JBoss/WildFly Server.Wildfly Dev">
+    <configuration default="false" name="Wildfly Staging" type="JBossConfiguration" factoryName="Local">
+      <option name="COMMON_VM_ARGUMENTS" value="-Xms1G -Djboss.server.default.config=standalone-staging.xml -Djboss.socket.binding.port-offset=1" />
+      <deployment><file path="$PROJECT_DIR$/app/app-ear/target/app.ear" /></deployment>
+      <ConfigurationWrapper RunnerId="Debug"><STARTUP>
+        <option name="USE_DEFAULT" value="false" />
+        <option name="SCRIPT" value="$USER_HOME$/servers/wildfly/bin/standalone.sh" />
+        <option name="PROGRAM_PARAMETERS" value="-b 192.0.2.10" />
+      </STARTUP></ConfigurationWrapper>
+      <method v="2" />
+    </configuration>
+    <configuration default="false" name="Wildfly Dev" type="JBossConfiguration" factoryName="Local">
+      <option name="COMMON_VM_ARGUMENTS" value="-Xms2G -Djboss.server.default.config=standalone-dev.xml" />
+      <deployment><file path="$PROJECT_DIR$/app/app-ear/target/app.ear" /></deployment>
+      <ConfigurationWrapper RunnerId="Run">
+        <option name="USE_ENV_VARIABLES" value="true" />
+        <EnvironmentVariables><option name="NAME" value="API_KEY" /><option name="VALUE" value="secret" /></EnvironmentVariables>
+        <STARTUP>
+          <option name="USE_DEFAULT" value="false" />
+          <option name="SCRIPT" value="$USER_HOME$/servers/wildfly/bin/standalone.sh" />
+        </STARTUP>
+      </ConfigurationWrapper>
+      <method v="2" />
+    </configuration>
+  </component>
+</project>"##;
+
+    #[test]
+    fn imports_all_configurations_and_activates_intellijs_selected_one() {
+        let (_host, project) = mock_project();
+        project
+            .write_file(".idea/workspace.xml", TWO_CONFIGS_XML)
+            .unwrap();
+        let imports = scan(&project, "/proj").unwrap();
+        assert_eq!(imports.len(), 2);
+        assert_eq!(selected_name(&project).as_deref(), Some("Wildfly Dev"));
+        apply_many("/proj", &imports, "Wildfly Dev").unwrap();
+        let state = config::load("/proj");
+        assert_eq!(state.profiles.len(), 2);
+        assert_eq!(state.active_profile.as_deref(), Some("Wildfly Dev"));
+        assert_eq!(state.config.server_config, "standalone-dev.xml");
+        assert_eq!(state.config.xms, "2G");
+        let home = format!(
+            "{}/servers/wildfly",
+            user_home().unwrap_or_else(|| "~".into())
+        );
+        for profile in state.profiles.values() {
+            assert_eq!(profile.config.home, home);
+            assert_eq!(
+                profile.config.env.get("JBOSS_HOME").map(String::as_str),
+                Some(home.as_str())
+            );
+        }
+        // Switching back restores the other configuration untouched.
+        let mut state = state;
+        assert!(state.activate_profile("Wildfly Staging"));
+        assert_eq!(state.config.server_config, "standalone-staging.xml");
+        assert_eq!(state.config.xms, "1G");
+        assert_eq!(state.config.bind_address, "192.0.2.10");
+    }
+
+    #[test]
+    fn imports_environment_before_launch_and_existing_home() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let xml = r##"<component name="ProjectRunConfigurationManager">
+          <configuration default="false" name="Wildfly Dev" type="JBossConfiguration">
+            <option name="COMMON_VM_ARGUMENTS" value="-Djboss.server.default.config=standalone-dev.xml" />
+            <deployment><file path="$PROJECT_DIR$/app/app-ear/target/app.ear"><settings /></file></deployment>
+            <ConfigurationWrapper VM_VAR="JAVA_OPTS" RunnerId="Run">
+              <option name="USE_ENV_VARIABLES" value="true" />
+              <EnvironmentVariables>
+                <option name="NAME" value="API_KEY" />
+                <option name="VALUE" value="example-key" />
+              </EnvironmentVariables>
+              <EnvironmentVariables>
+                <option name="NAME" value="URL_API" />
+                <option name="VALUE" value="http://example.invalid/" />
+              </EnvironmentVariables>
+              <EnvironmentVariables>
+                <option name="NAME" value="CONFIG_DIR" />
+                <option name="VALUE" value="$PROJECT_DIR$/config" />
+              </EnvironmentVariables>
+            </ConfigurationWrapper>
+            <ConfigurationWrapper VM_VAR="JAVA_OPTS" RunnerId="Debug">
+              <STARTUP>
+                <option name="USE_DEFAULT" value="false" />
+                <option name="SCRIPT" value="$USER_HOME$/servers/wildfly/bin/standalone.sh" />
+                <option name="PROGRAM_PARAMETERS" value="-b 192.0.2.10" />
+              </STARTUP>
+            </ConfigurationWrapper>
+            <log_file path="$USER_HOME$/servers/wildfly/standalone/log/server.log" />
+            <method v="2">
+              <option name="Maven.BeforeRunTask" enabled="true" file="$PROJECT_DIR$/app-core/pom.xml" goal="clean install -Dmaven.test.skip -s $USER_HOME$/.m2/settings.xml" />
+              <option name="Maven.BeforeRunTask" enabled="false" file="$PROJECT_DIR$/app/pom.xml" goal="clean package" />
+            </method>
+          </configuration>
+        </component>"##;
+        let doc = parse(xml);
+        let mut configs = Vec::new();
+        configurations(&doc, &mut configs);
+        let import = map("/proj", ".idea/workspace.xml", configs[0]);
+        assert_eq!(
+            import.artifact_path.as_deref(),
+            Some("/proj/app/app-ear/target/app.ear")
+        );
+        assert_eq!(import.artifact.as_deref(), Some("app.ear"));
+        assert_eq!(import.config.server_config, "standalone-dev.xml");
+        assert_eq!(import.config.version, config::DEFAULT_VERSION);
+        assert_eq!(import.config.bind_address, "192.0.2.10");
+        assert_eq!(
+            import.config.env.get("API_KEY").map(String::as_str),
+            Some("example-key")
+        );
+        assert_eq!(
+            import.config.env.get("URL_API").map(String::as_str),
+            Some("http://example.invalid/")
+        );
+        assert_eq!(
+            import.config.env.get("CONFIG_DIR").map(String::as_str),
+            Some("/proj/config")
+        );
+        assert_eq!(import.config.before_launch.len(), 2);
+        assert!(import.config.before_launch[0].enabled);
+        assert_eq!(
+            import.config.before_launch[0].file,
+            "/proj/app-core/pom.xml"
+        );
+        assert!(!import.config.before_launch[1].enabled);
+        let home = user_home().unwrap_or_else(|| "~".into());
+        let expected_home = format!("{home}/servers/wildfly");
+        assert_eq!(import.jboss_home.as_deref(), Some(expected_home.as_str()));
+    }
+
+    #[test]
+    fn unresolved_user_paths_are_asked_for_once_and_rewritten() {
+        let (host, _project) = mock_project();
+        let mut config = config::Config::for_root("/proj");
+        config.home = "~/servers/wildfly".into();
+        config
+            .env
+            .insert("JBOSS_HOME".into(), "~/servers/wildfly".into());
+        config
+            .env
+            .insert("MAVEN_SETTINGS".into(), "~/.m2/settings.xml".into());
+        config.before_launch.push(config::LaunchStep {
+            enabled: true,
+            file: "/proj/pom.xml".into(),
+            goals: "-s ~/.m2/settings.xml clean package".into(),
+        });
+        let import = Import {
+            name: "Wildfly Dev".into(),
+            source: ".idea/workspace.xml".into(),
+            config,
+            artifact: None,
+            artifact_path: Some("~/app.ear".into()),
+            artifacts: Vec::new(),
+            jboss_home: Some("~/servers/wildfly".into()),
+            found: vec!["JBOSS_HOME ~/servers/wildfly".into()],
+            warnings: Vec::new(),
+        };
+        let mut imports = vec![import.clone(), import];
+        host.answer_next_prompt(Some(&["/home/user"]));
+        resolve_user_paths(&mut imports).unwrap();
+        for import in imports {
+            let wildfly = "/home/user/servers/wildfly";
+            assert_eq!(import.jboss_home.as_deref(), Some(wildfly));
+            assert_eq!(import.config.home, wildfly);
+            assert_eq!(
+                import.config.env.get("JBOSS_HOME").map(String::as_str),
+                Some(wildfly)
+            );
+            assert_eq!(
+                import.config.env.get("MAVEN_SETTINGS").map(String::as_str),
+                Some("/home/user/.m2/settings.xml")
+            );
+            assert_eq!(
+                import.config.before_launch[0].goals,
+                "-s /home/user/.m2/settings.xml clean package"
+            );
+            assert_eq!(import.artifact_path.as_deref(), Some("/home/user/app.ear"));
+            assert_eq!(import.found, vec![format!("JBOSS_HOME {wildfly}")]);
+        }
     }
 }

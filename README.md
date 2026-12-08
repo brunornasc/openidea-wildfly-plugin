@@ -63,12 +63,14 @@ loads), the views and the capabilities the code needs.
 
 ### 2. Run and Debug
 
-The `launch_configurations` export publishes two configurations per project:
+The `launch_configurations` export publishes the active configuration plus one
+Run/Debug pair for every other saved profile:
 
 | id | name | effect |
 | --- | --- | --- |
 | `wildfly-run` | `WildFly <version> (Run)` | starts `java … org.jboss.as.standalone` |
 | `wildfly-debug` | `WildFly <version> (Debug)` | the same command + `-agentlib:jdwp=…` and `Debugger::Launch { language: "java" }` |
+| `wildfly-profile-<slug>-run` / `-debug` | `<profile> (Run/Debug)` | the same, for an imported profile that is not active |
 
 - `WildFly: Run` → `host::start_run("wildfly-run", …, false)`;
   `WildFly: Debug` → `host::start_run("wildfly-debug", …, true)`, integrated
@@ -151,6 +153,7 @@ The **Configuration** view (form) and `host::setting*` (Settings › Plugins):
 | Field | Default | Used for |
 | --- | --- | --- |
 | Version | `37.0.1.Final` | no `-D`; distribution directory |
+| Existing installation | empty | uses `JBOSS_HOME` instead of the plugin-managed copy |
 | HTTP port | `8080 + offset` | `-Djboss.http.port` |
 | Management port | `9990 + offset` | `-Djboss.management.http.port` |
 | JDWP port | `8787 + offset` | `-agentlib:jdwp=…address=` |
@@ -180,38 +183,58 @@ plugin reads it:
 - `WildFly: Import IntelliJ settings (.idea)` scans all three locations (in the
   same precedence order as the IDE's importer), ignores templates and temporary
   configurations, and de-duplicates by name;
-- with more than one configuration it opens a picker, then **shows a summary and
-  asks for confirmation** — nothing is applied silently;
+- **every** configuration is kept as a profile; IntelliJ's selected
+  `RunManager` entry becomes the active one (a picker appears only when the
+  selection is missing or unknown), then a summary is shown and confirmed —
+  nothing is applied silently;
+- `WildFly: Choose configuration` switches between the saved profiles later
+  without importing again;
 - opening the overview shows **one** notification with an _Import_ button when
   `.idea`/`.run` exists and nothing has been imported yet.
 
-Mapped settings: WildFly version from `JBOSS_HOME`/`SERVER_NAME`, `-Xms`/`-Xmx`,
-GC flags, `PORT_OFFSET`/`-Djboss.socket.binding.port-offset`, HTTP and management
-ports, JDWP port, `PROGRAM_PARAMETERS` (`-c <profile>` becomes the **server
-profile**, the rest become server arguments), other `-D…`/`-XX:…` flags and the
-deployment artifact.
+Mapped settings: WildFly version from `JBOSS_HOME`/the configuration name,
+`-Xms`/`-Xmx`, GC flags, `PORT_OFFSET`/`-Djboss.socket.binding.port-offset`, HTTP
+and management ports, JDWP port, `PROGRAM_PARAMETERS` (`-c <profile>` becomes
+the **server profile**, `-b` the bind address, the rest become server
+arguments), other `-D…`/`-XX:…` flags, the deployment artifact (including the
+exact `<file path>`), every `EnvironmentVariables` entry and IntelliJ's
+**Before launch** `Maven.BeforeRunTask` list (enabled/disabled, POM and goals).
 
-Artifacts also come from **`.idea/artifacts/*.xml`**: `<artifact name="app:war">`
-and `<output-path>` entries ending in `.war`/`.ear` are collected as deploy
-candidates, normalizing `$PROJECT_DIR$`. They are stored per project
-(`artifact_candidates`) and the **Deploy artifact** command looks them up by
-name anywhere in the project; if none has been built, the error names them.
+When IntelliJ points at a `JBOSS_HOME`/startup script, the importer **uses
+that installation directly** — including its custom `standalone*.xml`
+profiles — and exports `JBOSS_HOME` to the server process, so an existing
+WildFly runs without a fresh download. `$PROJECT_DIR$` is expanded; a
+`$USER_HOME$` that cannot be resolved inside the plugin sandbox is asked once
+through the directory picker (pick the home folder, e.g. `/home/user`),
+because Java and the process API do not expand `~`. That home is then used for
+every `~` path: the installation, environment values, Maven `-s ~/.m2/…`
+goals and artifact paths.
 
-**Deliberately not imported** (and listed in the summary): `JBOSS_HOME` and the
-installation path (the plugin keeps its own isolated distribution per project),
-an alternative JDK (the approved `java` on PATH is used), credentials and
-environment variables. The parser tolerates differences between IntelliJ
-versions by scanning all option values for `-X`, `-D` and `jdwp`.
+Artifacts also come from **`.idea/artifacts/*.xml`** and from Maven modules:
+nested `<module>/target/*.war`/`*.ear` are found by reading `pom.xml` files and
+resolving `build/finalName`/properties (a `<module>/<module>-ear/target`
+layout is covered by a test). Imported artifact paths are preferred by **Deploy
+artifact**; names remain deploy candidates.
+
+Before-launch Maven steps run before the plugin's own **Run**/**Debug**
+commands (the IDE's dynamic launch configurations cannot express them yet), and
+the imported environment is passed to both the launch configuration and the
+terminal fallback.
+
+**Deliberately not imported** (and listed in the summary): an alternative JDK
+(the approved `java` on PATH is used) and credentials.
 
 ### 6.2 Exporting back to IntelliJ
 
 `WildFly: Export IntelliJ settings (.run)` writes the current per-project
 configuration to **`.run/WildFly.run.xml`** — the shared location IntelliJ and
 OpenIDEA's own importer both read. It emits a `JBossConfiguration` with
-`JBOSS_HOME` (this project's isolated install), `VM_PARAMETERS`,
-`PROGRAM_PARAMETERS` (including `-c <profile>`), `PORT`, `PORT_OFFSET` and the
-deployment artifact. Because it uses exactly the `option` names the importer
-understands, exporting and importing again round-trips (covered by a test).
+`JBOSS_HOME` (the plugin-managed install or the external one in use),
+`VM_PARAMETERS`, `PROGRAM_PARAMETERS` (including `-c <profile>` and `-b`),
+`PORT`, `PORT_OFFSET`, the deployment artifact, environment variables and the
+before-launch Maven tasks. Because it uses exactly the `option` names the
+importer understands, exporting and importing again round-trips (covered by a
+test).
 
 - If the file already exists, the command **asks before overwriting** it.
 - It needs the optional **`project.write`** capability; without it the command
@@ -224,9 +247,11 @@ WildFly ships several profiles (`standalone.xml`, `standalone-full.xml`,
 actually present in `<install>/standalone/configuration/` (and falls back to the
 standard list before the distribution is installed):
 
-- The **Configuration** view has a **Server profile** choice and an
-  **Open profile in editor** button; `WildFly: Choose server profile` and
-  `WildFly: Open server profile in editor` do the same from Find Action.
+- The **Configuration** view has a **Configuration (imported from IntelliJ)**
+  choice, a **Server profile** choice and an **Open profile in editor** button;
+  `WildFly: Choose configuration` switches the whole imported profile, while
+  `WildFly: Choose server profile` and `WildFly: Open server profile in editor`
+  pick the `standalone*.xml` of the active one.
 - The selection is saved per project and passed as `-c <name>` on the next
   Run/Debug (unless `server_args` already contains `-c`/`--server-config`).
 - **Open in editor** opens the file from the plugin's private directory, so it
@@ -270,6 +295,7 @@ All grouped in the bottom **WildFly** tool window:
 `Tail server.log`, `Tail queries.log`, `Hibernate queries`, `Bind query values`,
 `Convert JPQL query to native SQL`, `Enable queries.log (Hibernate logging)`,
 `Import IntelliJ settings (.idea)`, `Export IntelliJ settings (.run)`,
+`Choose configuration (imported from IntelliJ)`,
 `Choose server profile (standalone*.xml)`, `Open server profile in editor`
 and `Refresh`. The most-used ones (`Install from local ZIP`, `Deploy`,
 `Live logs`, `Error list`) are also in the **Tools** menu; Deploy is a labelled
@@ -285,13 +311,21 @@ toolbar button and a clickable tree row.
 | `process:java` | high | start the server, `:shutdown`, direct `java` |
 | `process:curl` | high | download the distribution (skipped when a local ZIP is used) |
 | `process:unzip` | high | extract the distribution, including local ZIPs |
+| `process:mvn` | high | imported IntelliJ **Before launch** Maven tasks |
 | `net:api.github.com` | medium (optional) | live release catalogue |
+| `fs.read:~`, `fs.read:/media` | high (optional) | list every `standalone*.xml` of an existing install (including one symlinked to a mounted disk) and read its logs |
 | `process:tail` | high (optional) | native `tail -f` tabs and logs > 16 MiB |
+| `process:cp` | high (optional) | copy a `JBOSS_HOME` and deploy to an external install (Unix) |
+| `process:robocopy` | high (optional) | the same on Windows |
 | `clipboard` | medium (optional) | copy bound/native SQL |
 | `project.write` | high (optional) | export `.run/WildFly.run.xml` to IntelliJ |
 
 Instance files and directories live under `host::fs::plugin_dir()`, which needs
-no `fs.read`/`fs.write`. The only file the plugin writes inside the project is
+no `fs.read`/`fs.write`. With an external installation, optional `fs.read:~`
+lets the plugin list its `standalone*.xml` profiles and read its logs; without
+it only the current/standard profiles are offered and log reads fall back to
+`process:tail`. Deploy/copy use `process:cp`/`process:robocopy`. The only
+file the plugin writes inside the project is
 `.run/WildFly.run.xml` during an explicit export (and only after confirmation
 when it already exists). Nothing else in the user's project is modified.
 
@@ -299,7 +333,8 @@ when it already exists). Nothing else in the user's project is modified.
 
 - **Java** on `PATH` (the server is started directly by `java`, without a
   shell), plus `curl` and `unzip` for installation. With a local ZIP, `curl`
-  is never invoked.
+  is never invoked. **Maven** is needed only when imported before-launch tasks
+  exist; `cp`/`robocopy` only when copying or deploying to an external install.
 - `java`, `curl` and `unzip` are *pinned* by the IDE when the capability is
   granted; if they are missing then, grant the capability again after
   installing them.
@@ -385,7 +420,7 @@ src/i18n.rs              language setting and catalog lookup
 src/page.html            sandboxed log UI (filters, queries, actions)
 ```
 
-All parsing logic is pure and covered by `cargo test` (88 tests); host
+All parsing logic is pure and covered by `cargo test` (100 tests); host
 integrations are exercised against `MockHost`. There are regression tests for
 "a successful `unzip` that produces no WildFly layout must fail loudly", for
 "a failed view deploy must show an error notification", for selecting a WAR

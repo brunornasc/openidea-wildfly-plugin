@@ -5,6 +5,7 @@
 
 use openidea_plugin::{Error, host};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Storage prefix for a project's state.
 const STATE_PREFIX: &str = "wildfly:state:";
@@ -51,6 +52,69 @@ pub struct Config {
     pub server_args: String,
     /// Which `standalone*.xml` profile from `standalone/configuration/` to boot.
     pub server_config: String,
+    /// Existing WildFly installation to use instead of the plugin-managed one.
+    /// Empty means the isolated `<plugin_dir>/<project>/wildfly-<version>`.
+    pub home: String,
+    /// Environment variables added to Run/Debug and to the terminal fallback.
+    pub env: BTreeMap<String, String>,
+    /// Maven (or other) steps imported from IntelliJ's Before launch list.
+    pub before_launch: Vec<LaunchStep>,
+}
+
+/// One imported "Before launch" task. Only Maven tasks are understood today.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaunchStep {
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    /// POM file with `$PROJECT_DIR$`/`$USER_HOME$` already expanded when known.
+    pub file: String,
+    /// Maven goals and options, kept in the order IntelliJ stores them.
+    pub goals: String,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+impl Default for LaunchStep {
+    fn default() -> Self {
+        Self {
+            enabled: enabled_by_default(),
+            file: String::new(),
+            goals: String::new(),
+        }
+    }
+}
+
+/// One named configuration imported from IntelliJ (or created by the user).
+/// A project can keep several — e.g. two JBoss run configurations for the same
+/// server — and switch the active one at any time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    /// Display name (the IntelliJ run configuration name).
+    pub name: String,
+    /// File the configuration came from, relative to the project root.
+    pub source: String,
+    /// Full settings used when this profile is active.
+    pub config: Config,
+    pub artifact: Option<String>,
+    pub artifact_path: Option<String>,
+    pub artifacts: Vec<String>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            source: String::new(),
+            config: Config::default(),
+            artifact: None,
+            artifact_path: None,
+            artifacts: Vec::new(),
+        }
+    }
 }
 
 impl Config {
@@ -71,6 +135,9 @@ impl Config {
             java_opts: String::new(),
             server_args: String::new(),
             server_config: DEFAULT_SERVER_CONFIG.into(),
+            home: String::new(),
+            env: BTreeMap::new(),
+            before_launch: Vec::new(),
         }
     }
 
@@ -144,6 +211,8 @@ pub struct State {
     /// Artifact deployed by the plugin (deploy scanner marker files are read
     /// separately, from disk).
     pub artifact: Option<String>,
+    /// Full path of the artifact imported from IntelliJ; preferred by deploy.
+    pub artifact_path: Option<String>,
     /// Whether an IntelliJ `.idea`/`.run` configuration was already imported,
     /// so the one-time offer is not repeated.
     pub idea_imported: bool,
@@ -156,6 +225,46 @@ pub struct State {
     /// `WFLYSRV0026` ("started with errors") boot summary: the server IS up,
     /// but some services failed. Cleared on the next (clean) boot or stop.
     pub boot_warning: Option<String>,
+    /// Every configuration imported from IntelliJ, keyed by its display name.
+    pub profiles: BTreeMap<String, Profile>,
+    /// Name of the profile whose settings are in `config`/`artifact*` right now.
+    pub active_profile: Option<String>,
+}
+
+impl State {
+    /// Stores (or replaces) one imported configuration without activating it.
+    pub fn remember_profile(&mut self, profile: Profile) {
+        if !profile.name.trim().is_empty() {
+            self.profiles.insert(profile.name.clone(), profile);
+        }
+    }
+
+    /// Copies the named profile's settings into the active fields.
+    pub fn activate_profile(&mut self, name: &str) -> bool {
+        let Some(profile) = self.profiles.get(name).cloned() else {
+            return false;
+        };
+        self.config = profile.config;
+        self.artifact = profile.artifact;
+        self.artifact_path = profile.artifact_path;
+        self.artifact_candidates = profile.artifacts;
+        self.active_profile = Some(name.to_owned());
+        true
+    }
+
+    /// Writes the active fields back into their profile, so edits to the form
+    /// are not lost when switching configurations.
+    pub fn sync_active_profile(&mut self) {
+        let Some(name) = self.active_profile.clone() else {
+            return;
+        };
+        if let Some(profile) = self.profiles.get_mut(&name) {
+            profile.config = self.config.clone();
+            profile.artifact = self.artifact.clone();
+            profile.artifact_path = self.artifact_path.clone();
+            profile.artifacts = self.artifact_candidates.clone();
+        }
+    }
 }
 
 /// Files of one project's private WildFly installation.
@@ -163,8 +272,10 @@ pub struct State {
 pub struct Paths {
     /// `<plugin_dir>/<key>` (parent is the plugin data dir, which exists)
     pub project_dir: String,
-    /// `<project_dir>/wildfly-<version>`
+    /// `<project_dir>/wildfly-<version>` or the configured existing installation.
     pub home: String,
+    /// Whether `home` points outside the plugin-managed directory.
+    pub external: bool,
     pub standalone: String,
     pub log_dir: String,
     pub server_log: String,
@@ -241,7 +352,13 @@ pub fn paths(root: &str, config: &Config) -> Result<Paths, Error> {
     // exist. `plugin_dir` is the parent here, so keep the per-project folder
     // one level below it (no `instances/` mid-level to create first).
     let project_dir = join(&plugin_dir, &project_key(root));
-    let home = join(&project_dir, &format!("wildfly-{}", config.version));
+    let configured_home = config.home.trim();
+    let external = !configured_home.is_empty();
+    let home = if external {
+        configured_home.trim_end_matches(['/', '\\']).to_owned()
+    } else {
+        join(&project_dir, &format!("wildfly-{}", config.version))
+    };
     let standalone = join(&home, "standalone");
     let log_dir = join(&standalone, "log");
     let script = if is_windows(root) {
@@ -252,6 +369,7 @@ pub fn paths(root: &str, config: &Config) -> Result<Paths, Error> {
     Ok(Paths {
         project_dir,
         home: home.clone(),
+        external,
         standalone: standalone.clone(),
         log_dir: log_dir.clone(),
         server_log: join(&log_dir, "server.log"),
@@ -276,9 +394,12 @@ pub fn server_config_path(paths: &Paths, config: &Config) -> String {
     join(&paths.configuration, name)
 }
 
-/// The `standalone*.xml` profiles available in the installed distribution,
-/// falling back to the standard list before the download. The currently
-/// selected profile is always included (it may be a custom file).
+/// Every server-profile XML available in the configured installation's
+/// `standalone/configuration` folder. Projects often use custom names
+/// (`standalone-dev.xml`, `standalone-prod.xml`, …), so all `.xml` files are
+/// offered — not only the standard `standalone*.xml` set. Before the
+/// distribution is installed the standard list is used as a fallback. The
+/// currently selected profile is always included.
 pub fn available_server_configs(paths: &Paths, current: &str) -> Vec<String> {
     let mut names: Vec<String> = host::fs::read_dir(&paths.configuration)
         .map(|entries| {
@@ -287,7 +408,7 @@ pub fn available_server_configs(paths: &Paths, current: &str) -> Vec<String> {
                 .map(|e| e.name)
                 .filter(|name| {
                     let lower = name.to_ascii_lowercase();
-                    lower.starts_with("standalone") && lower.ends_with(".xml")
+                    lower.ends_with(".xml") && !name.starts_with('.')
                 })
                 .collect()
         })
@@ -299,9 +420,40 @@ pub fn available_server_configs(paths: &Paths, current: &str) -> Vec<String> {
     if !current.is_empty() && !names.iter().any(|n| n == current) {
         names.push(current.to_owned());
     }
-    names.sort();
+    // Keep the usual profiles first; custom ones are still visible below them.
+    names.sort_by_key(|name| {
+        let standard = STANDARD_CONFIGS.contains(&name.as_str());
+        (!standard, name.to_ascii_lowercase())
+    });
     names.dedup();
     names
+}
+
+/// Parses the Configuration form's environment field: one `NAME=VALUE` per
+/// line, `#` comments and blank lines ignored. Values may contain `=`.
+pub fn parse_env(text: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() {
+                env.insert(name.to_owned(), value.trim().to_owned());
+            }
+        }
+    }
+    env
+}
+
+/// The inverse of [`parse_env`], used to populate the editable form field.
+pub fn env_text(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn state_key(root: &str) -> String {
@@ -357,6 +509,25 @@ pub fn run_project(run_id: &str) -> Option<String> {
         .flatten()
 }
 
+/// What WildFly's `bin/common.sh` (`setDefaultModularJvmOptions`) adds to
+/// `JAVA_OPTS` on a modular JDK (9+). The plugin starts `java` directly instead
+/// of `standalone.sh`, so it must add them itself: without `java.util` opened,
+/// Infinispan's marshalling aborts the boot (`EnumMapExternalizer` →
+/// `InaccessibleObjectException`), and JBoss Marshalling needs the others.
+pub const MODULAR_JVM_OPTIONS: [&str; 11] = [
+    "--add-exports=java.desktop/sun.awt=ALL-UNNAMED",
+    "--add-exports=java.naming/com.sun.jndi.ldap=ALL-UNNAMED",
+    "--add-opens=java.base/java.lang=ALL-UNNAMED",
+    "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED",
+    "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+    "--add-opens=java.base/java.io=ALL-UNNAMED",
+    "--add-opens=java.base/java.security=ALL-UNNAMED",
+    "--add-opens=java.base/java.util=ALL-UNNAMED",
+    "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
+    "--add-opens=java.management/javax.management=ALL-UNNAMED",
+    "--add-opens=java.naming/javax.naming=ALL-UNNAMED",
+];
+
 /// The full `java` argv that boots WildFly's `org.jboss.as.standalone`.
 ///
 /// `jboss.socket.binding.port-offset` moves every socket binding (including
@@ -399,6 +570,11 @@ pub fn java_args(config: &Config, paths: &Paths, debug: bool, windows: bool) -> 
         args.push(gc.into());
     }
     args.extend(shell_words(&config.java_opts));
+    // Same rule as common.sh: a user-provided --add-modules means they set up
+    // the module options themselves.
+    if !config.java_opts.contains("--add-modules") {
+        args.extend(MODULAR_JVM_OPTIONS.iter().map(|opt| (*opt).to_owned()));
+    }
     if debug {
         if !windows {
             args.push("-XX:+StartAttachListener".into());
@@ -497,9 +673,9 @@ mod tests {
 
     #[test]
     fn keys_are_stable_and_filesystem_safe() {
-        let a = project_key("/home/bruno/projetos/app");
-        let b = project_key("/home/bruno/projetos/app");
-        let c = project_key("/home/bruno/projetos/outro app");
+        let a = project_key("/projects/app");
+        let b = project_key("/projects/app");
+        let c = project_key("/projects/other app");
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(
@@ -544,6 +720,7 @@ mod tests {
             jboss_modules: "/p/proj/wildfly-37/jboss-modules.jar".into(),
             standalone_script: "/p/proj/wildfly-37/bin/standalone.sh".into(),
             zip: "/p/wildfly-37.zip".into(),
+            external: false,
         };
         let run = java_args(&config, &paths, false, false);
         assert!(run.contains(&"-Xms128m".to_owned()));
@@ -552,6 +729,17 @@ mod tests {
         assert!(run.contains(&format!("-Djboss.http.port=8080")));
         assert!(run.contains(&"org.jboss.as.standalone".to_owned()));
         assert!(!run.iter().any(|a| a.contains("jdwp")));
+        // standalone.sh adds these on a modular JDK; starting java directly
+        // must not lose them (Infinispan marshalling needs java.util opened).
+        assert!(
+            run.contains(&"--add-opens=java.base/java.util=ALL-UNNAMED".to_owned()),
+            "{run:?}"
+        );
+
+        let mut custom = config.clone();
+        custom.java_opts = "--add-modules=java.se".into();
+        let custom = java_args(&custom, &paths, false, false);
+        assert!(!custom.iter().any(|a| a.starts_with("--add-opens=")));
 
         let debug = java_args(&config, &paths, true, false);
         assert!(
@@ -590,6 +778,42 @@ mod tests {
     #[test]
     fn windows_paths_are_detected() {
         assert!(is_windows(r"C:\projects\app"));
-        assert!(!is_windows("/home/bruno/app"));
+        assert!(!is_windows("/projects/app"));
+    }
+
+    #[test]
+    fn every_xml_profile_of_an_existing_installation_is_offered() {
+        let host = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["fs.read:/opt/wildfly", "storage"]);
+        let config = Config {
+            home: "/opt/wildfly".into(),
+            ..Config::for_root("/proj")
+        };
+        let paths = paths("/proj", &config).unwrap();
+        assert!(paths.external);
+        for name in [
+            "standalone.xml",
+            "standalone-dev.xml",
+            "standalone-prod.xml",
+            "custom.xml",
+        ] {
+            host.add_external_file(&join(&paths.configuration, name), "<server/>");
+        }
+        host.add_external_file(&join(&paths.configuration, "notes.txt"), "not xml");
+        let names = available_server_configs(&paths, "standalone-dev.xml");
+        assert!(names.contains(&"standalone.xml".to_owned()));
+        assert!(names.contains(&"standalone-dev.xml".to_owned()));
+        assert!(names.contains(&"standalone-prod.xml".to_owned()));
+        assert!(names.contains(&"custom.xml".to_owned()));
+        assert!(!names.contains(&"notes.txt".to_owned()));
+    }
+
+    #[test]
+    fn environment_text_round_trips() {
+        let env = parse_env("A=1\n# comment\n\nB=two=three\n  C = spaced value  \n");
+        assert_eq!(env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(env.get("B").map(String::as_str), Some("two=three"));
+        assert_eq!(env.get("C").map(String::as_str), Some("spaced value"));
+        assert_eq!(parse_env(&env_text(&env)), env);
     }
 }
