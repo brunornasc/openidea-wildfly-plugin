@@ -981,11 +981,30 @@ pub fn apply_many(root: &str, imports: &[Import], active: &str) -> Result<(), Er
     config::save(root, &state)
 }
 
+/// The user's home folder without relying on the WASI environment (the plugin
+/// sandbox has no `HOME`): `java` is a required capability of this plugin, and
+/// its `user.home` system property is exactly the folder IntelliJ's
+/// `$USER_HOME$` meant. `None` when java cannot run; the caller then asks.
+fn detected_user_home() -> Option<String> {
+    let out = host::run_command(
+        &host::Command::new("java").args(["-XshowSettings:properties", "-version"]),
+        None,
+        None,
+    )
+    .ok()?;
+    format!("{}\n{}", out.stdout, out.stderr)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("user.home = "))
+        .map(|home| home.trim().trim_end_matches(['/', '\\']).to_owned())
+        .filter(|home| !home.is_empty())
+}
+
 /// Replaces `~` paths that stayed unresolved because the plugin's WASI exposes
 /// no `HOME`. Java and the host's process API do not expand `~`, so an imported
 /// script (`$USER_HOME$/programas/wildfly/bin/standalone.sh`) or Maven goal
-/// (`-s ~/.m2/settings.xml`) needs a real path before it can run. The user
-/// picks their home folder once; every `~` path is expanded with it, including
+/// (`-s ~/.m2/settings.xml`) needs a real path before it can run. The home
+/// folder comes from `java`'s `user.home`; only when that is unavailable is the
+/// user asked to pick it. Every `~` path is expanded with it, including
 /// symlinked installation directories.
 pub fn resolve_user_paths(imports: &mut [Import]) -> Result<(), Error> {
     let needs_home = imports.iter().any(|import| {
@@ -1002,11 +1021,17 @@ pub fn resolve_user_paths(imports: &mut [Import]) -> Result<(), Error> {
     if !needs_home {
         return Ok(());
     }
-    let Some(picked) = host::pick_directory(&i18n::t("User home folder ($USER_HOME$ / ~)"), None)?
-    else {
-        return Ok(());
+    let home = match detected_user_home() {
+        Some(home) => home,
+        None => {
+            let Some(picked) =
+                host::pick_directory(&i18n::t("User home folder ($USER_HOME$ / ~)"), None)?
+            else {
+                return Ok(());
+            };
+            picked.trim_end_matches(['/', '\\']).to_owned()
+        }
     };
-    let home = picked.trim_end_matches(['/', '\\']).to_owned();
     if home.is_empty() {
         return Ok(());
     }
@@ -1604,6 +1629,43 @@ mod tests {
         let home = user_home().unwrap_or_else(|| "~".into());
         let expected_home = format!("{home}/servers/wildfly");
         assert_eq!(import.jboss_home.as_deref(), Some(expected_home.as_str()));
+    }
+
+    #[test]
+    fn user_paths_use_javas_user_home_without_asking() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:java"]);
+        host.on_process("java", |_args, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: "Property settings:\n    user.home = /home/user\n".into(),
+            })
+        });
+        let mut config = config::Config::for_root("/proj");
+        config.home = "~/servers/wildfly".into();
+        let import = Import {
+            name: "Wildfly Dev".into(),
+            source: ".idea/workspace.xml".into(),
+            config,
+            artifact: None,
+            artifact_path: Some("~/app.ear".into()),
+            artifacts: Vec::new(),
+            jboss_home: Some("~/servers/wildfly".into()),
+            found: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut imports = vec![import];
+        resolve_user_paths(&mut imports).unwrap();
+        assert_eq!(imports[0].config.home, "/home/user/servers/wildfly");
+        assert_eq!(
+            imports[0].jboss_home.as_deref(),
+            Some("/home/user/servers/wildfly")
+        );
+        assert_eq!(
+            imports[0].artifact_path.as_deref(),
+            Some("/home/user/app.ear")
+        );
+        assert!(host.process_runs().iter().any(|run| run.program == "java"));
     }
 
     #[test]

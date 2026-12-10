@@ -19,6 +19,7 @@ activation = [
   "on-view:versions",
   "on-event:run-exited",
   "on-event:terminal-exited",
+  "on-event:file-saved",
   "on-event:files-changed",
   "on-schedule:60",
 ]
@@ -45,6 +46,8 @@ optional = [
   "process:tail",       # native `tail -f` log tabs
   "process:cp",         # copy JBOSS_HOME / deploy to an external install (Unix)
   "process:robocopy",   # the same on Windows
+  "process:rm",         # remove a deployment and its scanner markers (Unix)
+  "process:cmd",        # the same on Windows (`cmd /c del`)
   "clipboard",          # copy bound/native queries
   "project.write",      # export the IntelliJ .run configuration (only .run/WildFly.run.xml)
 ]

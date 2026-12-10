@@ -92,7 +92,15 @@ Run/Debug pair for every other saved profile:
   `Starting` → `Running`.
 - The **WildFly** view lists each artifact with its state, combining deployment
   scanner marker files (`.deployed`, `.failed`, `.isdeploying`, `.undeployed`, …)
-  with `WFLYUT0021`/`WFLYUT0022` events from `server.log`.
+  with `WFLYUT0021`/`WFLYUT0022` events from `server.log`. A marker file is the
+  current state; log events only enrich its detail (the last event wins for an
+  artifact that exists only in the log).
+- Activating a deployment row in the view removes it: it is undeployed from a
+  running server through `jboss-cli`, its artifact and marker files are deleted
+  from the scanner (`process:rm` on Unix, `process:cmd` on Windows, when
+  granted), and the entry is hidden (a "Show N hidden deployment(s)" row brings
+  them back). Hidden entries reappear automatically after a new deployment of
+  the same name.
 - `WildFly: Deploy artifact` finds every `.war`/`.ear` in the project — from
   the project index **and** from classic output paths probed on disk with
   `Project::exists` (the index often hides generated folders like `target/`),
@@ -254,10 +262,14 @@ standard list before the distribution is installed):
   pick the `standalone*.xml` of the active one.
 - The selection is saved per project and passed as `-c <name>` on the next
   Run/Debug (unless `server_args` already contains `-c`/`--server-config`).
-- **Open in editor** opens the file from the plugin's private directory, so it
-  needs no extra grant and edits cannot leak into another project. It is the
-  same file the `queries.log` handler is installed into, so selecting a
-  different profile also moves the Hibernate appender patch there.
+- **Open in editor** opens the file when it lives in the plugin's private
+  directory or inside the project. A profile elsewhere (an external WildFly
+  installation) is opened as a copy inside the project
+  (`.wildfly-edit-<name>`): the IDE's editor only opens project/plugin files,
+  so the copy is what you edit, and it is copied back to the real file (with
+  `process:cp` / `process:cmd`) when you save it. It is the same file the
+  `queries.log` handler is installed into, so selecting a different profile
+  also moves the Hibernate appender patch there.
 - If the profile is missing (version not installed yet) the command explains
   the install step instead of failing obscurely.
 
@@ -317,6 +329,8 @@ toolbar button and a clickable tree row.
 | `process:tail` | high (optional) | native `tail -f` tabs and logs > 16 MiB |
 | `process:cp` | high (optional) | copy a `JBOSS_HOME` and deploy to an external install (Unix) |
 | `process:robocopy` | high (optional) | the same on Windows |
+| `process:rm` | high (optional) | remove a deployment and its scanner markers (Unix) |
+| `process:cmd` | high (optional) | the same on Windows (`cmd /c del`) |
 | `clipboard` | medium (optional) | copy bound/native SQL |
 | `project.write` | high (optional) | export `.run/WildFly.run.xml` to IntelliJ |
 

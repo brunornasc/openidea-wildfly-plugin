@@ -77,6 +77,18 @@ fn root_of(ctx: &Invocation) -> Result<String, Error> {
     ctx.project().ok_or(i18n::t("Open a project first"))?.root()
 }
 
+/// Whether the IDE's editor may open `path`: it only opens files inside the
+/// project or the plugin's own directory.
+fn profile_openable(root: &str, path: &str) -> bool {
+    fn inside(base: &str, path: &str) -> bool {
+        let base = base.trim_end_matches(['/', '\\']);
+        path == base
+            || path.starts_with(&format!("{base}/"))
+            || path.starts_with(&format!("{base}\\"))
+    }
+    inside(root, path) || host::fs::plugin_dir().is_ok_and(|dir| inside(&dir, path))
+}
+
 fn tail_lines() -> usize {
     host::setting_number("tailLines")
         .unwrap_or(500.0)
@@ -573,10 +585,15 @@ impl WildFly {
     }
 
     /// Opens the selected profile in the editor so it can be modified. The
-    /// file lives in the plugin's private directory, so no extra grant is
-    /// needed and it is per-project (editing it cannot affect other projects).
-    fn open_server_config(&self, root: &str) -> Result<String, Error> {
-        let state = config::load(root);
+    /// IDE's editor only opens files inside the project or the plugin's own
+    /// directory: a profile elsewhere (an external WildFly installation) is
+    /// edited through a copy inside the project, copied back when saved.
+    fn open_server_config(
+        &self,
+        project: &openidea_plugin::host::Project,
+        root: &str,
+    ) -> Result<String, Error> {
+        let mut state = config::load(root);
         let paths = config::paths(root, &state.config)?;
         let path = config::server_config_path(&paths, &state.config);
         if host::fs::stat(&path).is_err() {
@@ -585,8 +602,115 @@ impl WildFly {
                 &[("name", &state.config.server_config)],
             )));
         }
-        host::open_editor(&path, None)?;
-        Ok(i18n::tf("Opened {path} for editing.", &[("path", &path)]))
+        if profile_openable(root, &path) {
+            host::open_editor(&path, None)?;
+            return Ok(i18n::tf("Opened {path} for editing.", &[("path", &path)]));
+        }
+        let text = host::fs::read_file(&path)?;
+        // The mirror must live inside the project: `file-saved` events are only
+        // delivered for project files (the IDE editor can still open it, and
+        // the plugin dir, but the save event would be dropped there).
+        let name: String = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("standalone.xml")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let relative = format!(".wildfly-edit-{name}");
+        project.write_file(&relative, &text).map_err(|error| match error {
+            Error::Denied(_) => Error::Failed(i18n::t(
+                "Grant the project.write capability in Settings › Plugins to edit the profile through a copy inside the project.",
+            )),
+            other => other,
+        })?;
+        let temp = config::join(root, &relative);
+        state.profile_mirror = Some(config::ProfileMirror {
+            temp: temp.clone(),
+            target: path.clone(),
+            synced: config::content_hash(&text),
+        });
+        config::save(root, &state)?;
+        host::open_editor(&temp, None)?;
+        Ok(i18n::tf(
+            "{path} is outside the project: editing a copy inside the project; it is copied back when you save it.",
+            &[("path", &path)],
+        ))
+    }
+
+    /// Copies a mirrored profile back to the real file after it is saved in the
+    /// editor (a `file-saved` event). Only the mirror this project opened is
+    /// handled, and only when its content actually changed.
+    fn sync_profile_mirror(&mut self, saved: &str, ctx: &Invocation) {
+        let Ok(root) = root_of(ctx) else {
+            return;
+        };
+        let Some(project) = ctx.project() else {
+            return;
+        };
+        let mut state = config::load(&root);
+        let Some(mirror) = state.profile_mirror.clone() else {
+            return;
+        };
+        if saved != mirror.temp {
+            return;
+        }
+        // The mirror is a project file: read it with project.read (unsaved
+        // editor contents win), like Project::write_file created it.
+        let Ok(text) = project.read_file(&mirror.temp) else {
+            return;
+        };
+        let hash = config::content_hash(&text);
+        if hash == mirror.synced {
+            return;
+        }
+        let result = if profile_openable(&root, &mirror.target) {
+            host::fs::write_file(&mirror.target, &text)
+        } else {
+            let (program, args) = if config::is_windows(&root) {
+                (
+                    "cmd",
+                    vec![
+                        "/c".to_owned(),
+                        "copy".to_owned(),
+                        "/y".to_owned(),
+                        mirror.temp.clone(),
+                        mirror.target.clone(),
+                    ],
+                )
+            } else {
+                ("cp", vec![mirror.temp.clone(), mirror.target.clone()])
+            };
+            host::run_command(&Command::new(program).args(args), None, None).map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                state.profile_mirror = Some(config::ProfileMirror {
+                    synced: hash,
+                    ..mirror.clone()
+                });
+                let _ = config::save(&root, &state);
+                notify(
+                    NotificationLevel::Info,
+                    "WildFly",
+                    &i18n::tf("Saved back to {path}.", &[("path", &mirror.target)]),
+                );
+            }
+            Err(error) => notify(
+                NotificationLevel::Warning,
+                "WildFly",
+                &i18n::tf(
+                    "Could not save back to {path}: {error}",
+                    &[("path", &mirror.target), ("error", &error.to_string())],
+                ),
+            ),
+        }
     }
 
     /// Writes an IntelliJ shared run configuration back into `.run/`.
@@ -1041,12 +1165,140 @@ impl WildFly {
         let mut state = config::load(root);
         state.artifact = Some(name.clone());
         state.artifact_path = Some(chosen.clone());
+        // A fresh deployment of an entry that had been removed brings it back.
+        state.hidden_deployments.retain(|hidden| *hidden != name);
         config::save(root, &state)?;
         refresh_all();
         Ok(i18n::tf(
             "{name} copied to the WildFly deployment scanner.",
             &[("name", &name)],
         ))
+    }
+
+    /// Removes one deployment the user no longer wants: undeploys it from a
+    /// running server, deletes the artifact and its scanner markers, and hides
+    /// the entry (old server.log lines would list it again otherwise).
+    fn remove_deployment(&self, root: &str, artifact: &str) -> Result<String, Error> {
+        // The name comes from a marker file or a log line: never let it
+        // escape the deployments folder.
+        let name = artifact
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(artifact)
+            .trim()
+            .to_owned();
+        if name.is_empty() || name.starts_with('-') || name.contains(['\0', '"']) {
+            return Err(Error::Invalid(i18n::tf(
+                "invalid deployment name {name}",
+                &[("name", artifact)],
+            )));
+        }
+        let state = config::load(root);
+        let paths = config::paths(root, &state.config)?;
+        if !host::confirm(
+            &i18n::tf("WildFly: remove {name}?", &[("name", &name)]),
+            &i18n::t(
+                "The deployment is undeployed (when the server is running), its file and marker files are deleted from the deployment scanner, and the entry is hidden from this view.",
+            ),
+        )? {
+            return Err(Error::Cancelled);
+        }
+        let mut done: Vec<String> = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
+
+        // 1. Undeploy from the running server (best effort: it may be stopped).
+        match host::run_command(
+            &Command::new("java").args(config::undeploy_args(&state.config, &paths, &name)),
+            None,
+            None,
+        ) {
+            Ok(out) if out.status == Some(0) => done.push(i18n::t("undeployed")),
+            Ok(out) => problems.push(i18n::tf(
+                "undeploy: {detail}",
+                &[("detail", &first_line(&out.stderr))],
+            )),
+            Err(error) => problems.push(i18n::tf(
+                "undeploy: {detail}",
+                &[("detail", &error.to_string())],
+            )),
+        }
+
+        // 2. Delete the artifact and every scanner marker next to it. Only
+        // what exists: a ghost entry (an imported path that was never built)
+        // needs no deletion, so no rm grant is required for it.
+        let mut files: Vec<String> = Vec::new();
+        for path in std::iter::once(config::join(&paths.deployments, &name)).chain(
+            logs::MARKERS
+                .iter()
+                .map(|(suffix, _)| config::join(&paths.deployments, &format!("{name}{suffix}"))),
+        ) {
+            match host::fs::stat(&path) {
+                Ok(_) => files.push(path),
+                Err(Error::NotFound(_)) => {}
+                // No read grant: let rm decide instead of skipping.
+                Err(_) => files.push(path),
+            }
+        }
+        if files.is_empty() {
+            done.push(i18n::t("nothing to delete"));
+        } else {
+            let windows = config::is_windows(root);
+            let mut args: Vec<String> = if windows {
+                vec!["/c".into(), "del".into(), "/f".into(), "/q".into()]
+            } else {
+                vec!["-f".into(), "--".into()]
+            };
+            args.extend(files);
+            match host::run_command(
+                &Command::new(if windows { "cmd" } else { "rm" }).args(args),
+                None,
+                None,
+            ) {
+                Ok(out) if out.status == Some(0) => done.push(i18n::t("files deleted")),
+                Ok(out) => problems.push(i18n::tf(
+                    "delete: {detail}",
+                    &[("detail", &first_line(&out.stderr))],
+                )),
+                Err(error) => problems.push(i18n::tf(
+                    "delete: {detail}",
+                    &[("detail", &error.to_string())],
+                )),
+            }
+        }
+
+        // 3. Hide it: an old log tail (or a marker that could not be deleted)
+        // would bring the entry right back.
+        let mut state = config::load(root);
+        if !state.hidden_deployments.iter().any(|hidden| hidden == &name) {
+            state.hidden_deployments.push(name.clone());
+        }
+        config::save(root, &state)?;
+        refresh_all();
+
+        let mut summary = i18n::tf(
+            "{name}: {done}.",
+            &[
+                ("name", &name),
+                (
+                    "done",
+                    &if done.is_empty() {
+                        i18n::t("hidden from the view")
+                    } else {
+                        format!("{}; {}", done.join(", "), i18n::t("hidden from the view"))
+                    },
+                ),
+            ],
+        );
+        if !problems.is_empty() {
+            summary = format!("{} {}", summary, problems.join(", "));
+        }
+        let level = if problems.is_empty() {
+            NotificationLevel::Info
+        } else {
+            NotificationLevel::Warning
+        };
+        notify(level, "WildFly", &summary);
+        Ok(summary)
     }
 
     fn open_tail(&self, root: &str, source: &str) -> Result<(), Error> {
@@ -1232,9 +1484,10 @@ impl WildFly {
         Ok(())
     }
 
-    fn on_exit(&mut self, run_id: &str, status: Option<i32>, stopped: bool, ctx: &Invocation) {
-        let root = config::run_project(run_id).or_else(|| root_of(ctx).ok());
-        let Some(root) = root else {
+    fn on_exit(&mut self, run_id: &str, status: Option<i32>, stopped: bool) {
+        // Only this plugin's own runs: the window also reports Maven, shell and
+        // other plugins' runs, and those must not set the WildFly status.
+        let Some(root) = config::run_project(run_id) else {
             return;
         };
         let next = if stopped || status == Some(0) {
@@ -1329,7 +1582,8 @@ impl WildFly {
             }
             "open-server-config" => {
                 let root = root_of(ctx)?;
-                Ok(Some(self.open_server_config(&root)?))
+                let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
+                Ok(Some(self.open_server_config(&project, &root)?))
             }
             "logs" => {
                 host::reveal_view(LOGS)?;
@@ -1494,6 +1748,7 @@ impl Plugin for WildFly {
         for kind in [
             EventKind::RunExited,
             EventKind::TerminalExited,
+            EventKind::FileSaved,
             EventKind::FilesChanged,
             EventKind::Scheduled,
         ] {
@@ -1515,9 +1770,11 @@ impl Plugin for WildFly {
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
             if let Some(exit) = event.run_exited() {
-                self.on_exit(&exit.id, exit.status, exit.killed, ctx);
+                self.on_exit(&exit.id, exit.status, exit.killed);
             } else if let Some(exit) = event.terminal_exited() {
-                self.on_exit(&exit.id, exit.status, exit.closed, ctx);
+                self.on_exit(&exit.id, exit.status, exit.closed);
+            } else if let Event::FileSaved(path) = event {
+                self.sync_profile_mirror(path, ctx);
             } else if matches!(event, Event::Scheduled) {
                 let _ = self.refresh_status(ctx);
             } else if matches!(event, Event::FilesChanged(_)) {
@@ -1661,6 +1918,26 @@ impl Views for WildFly {
                     ViewEvent::Activate(key) if key == "deploy" || key == "deploy:action" => {
                         self.view_command("deploy", ctx, OVERVIEW)
                     }
+                    ViewEvent::Activate(key) | ViewEvent::Select(key)
+                        if key == "deploy:show-hidden" =>
+                    {
+                        let mut state = config::load(&root);
+                        state.hidden_deployments.clear();
+                        config::save(&root, &state)?;
+                        refresh_all();
+                    }
+                    // Single or double click on a deployment row: remove it
+                    // (the confirmation dialog is the safeguard).
+                    ViewEvent::Activate(key) | ViewEvent::Select(key)
+                        if key.starts_with("deploy:") && key != "deploy:action" =>
+                    {
+                        if let Err(error) =
+                            self.remove_deployment(&root, &key["deploy:".len()..])
+                            && !matches!(error, Error::Cancelled)
+                        {
+                            notify(NotificationLevel::Error, "WildFly", &error.to_string());
+                        }
+                    }
                     ViewEvent::Select(key) if key == "deploy:action" => {
                         self.view_command("deploy", ctx, OVERVIEW)
                     }
@@ -1696,7 +1973,10 @@ impl WildFly {
         let installed = versions::available(&paths);
         let lines = self.server_lines(&root).unwrap_or_default();
         let error_count = logs::errors(&lines).len();
-        let deploys = logs::deploy_states(&paths, &lines);
+        let deploys: Vec<logs::DeployState> = logs::deploy_states(&paths, &lines)
+            .into_iter()
+            .filter(|deploy| !state.hidden_deployments.contains(&deploy.artifact))
+            .collect();
         let query_count = self.parsed_queries.len();
         // Explain *why* it is not installed instead of a bare label: the ZIP
         // may be cached while the extraction never happened.
@@ -1895,6 +2175,20 @@ impl WildFly {
                 .detail(&deploy.detail),
             );
         }
+        if !state.hidden_deployments.is_empty() {
+            items.push(
+                TreeItem::new(
+                    "deploy:show-hidden",
+                    &i18n::tf(
+                        "Show {count} hidden deployment(s)",
+                        &[("count", &state.hidden_deployments.len().to_string())],
+                    ),
+                )
+                .parent("deploy")
+                .icon("refresh")
+                .detail(&i18n::t("removed entries; activate to show them again")),
+            );
+        }
         if let Some(warning) = &state.boot_warning {
             items.push(
                 TreeItem::new("boot-warning", &clip(warning, 180))
@@ -1929,20 +2223,30 @@ impl WildFly {
         let mut view = View::new(Body::Tree(items));
         // Buttons with no icon render as text: keep the two most important
         // commands (Deploy / local install) labelled so they are discoverable.
-        for (id, label, icon) in [
-            ("run", "Run", Some("run")),
-            ("debug", "Debug", Some("debug")),
-            ("stop", "Stop", Some("stop")),
-            ("install", "Install", Some("download")),
-            ("deploy", "Deploy", None),
-            ("refresh", "Refresh", Some("refresh")),
-            ("configure", "Configure", Some("settings")),
-            ("import-idea", "Import .idea", Some("folder")),
-            ("export-idea", "Export .idea", Some("upload")),
-            ("choose-profile", "Choose configuration", Some("folder")),
-            ("choose-server-config", "Server profile", Some("file")),
+        // Run/Debug are disabled while the server is up (or coming up/down) and
+        // Stop while it is not, so the toolbar matches the server's state.
+        let active = matches!(
+            &state.status,
+            config::Status::Starting | config::Status::Running | config::Status::Stopping
+        );
+        let running = matches!(
+            &state.status,
+            config::Status::Starting | config::Status::Running
+        );
+        for (id, label, icon, enabled) in [
+            ("run", "Run", Some("run"), !active),
+            ("debug", "Debug", Some("debug"), !active),
+            ("stop", "Stop", Some("stop"), running),
+            ("install", "Install", Some("download"), true),
+            ("deploy", "Deploy", None, true),
+            ("refresh", "Refresh", Some("refresh"), true),
+            ("configure", "Configure", Some("settings"), true),
+            ("import-idea", "Import .idea", Some("folder"), true),
+            ("export-idea", "Export .idea", Some("upload"), true),
+            ("choose-profile", "Choose configuration", Some("folder"), true),
+            ("choose-server-config", "Server profile", Some("file"), true),
         ] {
-            let mut button = Button::new(id, &i18n::t(label));
+            let mut button = Button::new(id, &i18n::t(label)).enabled(enabled);
             if let Some(icon) = icon {
                 button = button.icon(icon);
             }
@@ -2133,7 +2437,11 @@ impl WildFly {
                 Button::new("choose-profile", &i18n::t("Choose configuration")).icon("folder"),
             )
             .button(
-                Button::new("open-server-config", &i18n::t("Open profile in editor")).icon("edit"),
+                Button::new(
+                    "open-server-config",
+                    &i18n::tf("Open {name} in editor", &[("name", &config.server_config)]),
+                )
+                .icon("edit"),
             )
             .status(&i18n::t(
                 "Environment variables accept one NAME=VALUE per line. Changes are saved per project and applied on the next Run/Debug.",
@@ -2196,7 +2504,8 @@ impl WildFly {
                 return Ok(());
             }
             ViewEvent::Button(id) if id == "open-server-config" => {
-                let _ = self.open_server_config(&root)?;
+                let project = ctx.project().ok_or(i18n::t("Open a project first"))?;
+                let _ = self.open_server_config(&project, &root)?;
                 return Ok(());
             }
             ViewEvent::Field(key, value) => apply_config_field(&root, &key, &value)?,
@@ -2367,8 +2676,10 @@ mod tests {
             "process:tail",
             "process:cp",
             "process:robocopy",
+            "process:rm",
             "clipboard",
             "project.write",
+            "fs.read:/opt/wildfly",
         ]);
         host.set_project_root(Some(ROOT));
         host
@@ -2532,6 +2843,21 @@ mod tests {
         };
         plugin.handle_events(&[event], &host.invocation());
         assert_eq!(config::load(ROOT).status, config::Status::Stopped);
+    }
+
+    #[test]
+    fn another_plugins_run_exit_does_not_touch_the_status() {
+        let host = host();
+        let mut plugin = WildFly::default();
+        let mut state = config::load(ROOT);
+        state.status = config::Status::Running;
+        config::save(ROOT, &state).unwrap();
+        let event = Event::Other {
+            kind: "run-exited".into(),
+            data: r#"{"id":"maven-run-1","config":"Maven","status":1,"killed":false}"#.into(),
+        };
+        plugin.handle_events(&[event], &host.invocation());
+        assert_eq!(config::load(ROOT).status, config::Status::Running);
     }
 
     #[test]
@@ -2827,6 +3153,53 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_deployment_hides_it_and_deletes_its_files() {
+        let host = host();
+        let paths = config::paths(ROOT, &config::Config::for_root(ROOT)).unwrap();
+        host.add_external_file(&config::join(&paths.deployments, "app.war.failed"), "");
+        host.on_process("rm", |_args, _| Ok(process_ok()));
+        host.on_process("java", |_args, _| Ok(process_ok()));
+        host.answer_next_prompt(Some(&["ok"])); // the confirmation
+        let mut plugin = WildFly::default();
+        plugin
+            .handle(
+                OVERVIEW,
+                ViewEvent::Activate("deploy:app.war".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert!(
+            config::load(ROOT)
+                .hidden_deployments
+                .contains(&"app.war".to_owned())
+        );
+        assert!(host.process_runs().iter().any(|run| run.program == "rm"));
+        let view = plugin.render(OVERVIEW, None, &host.invocation()).unwrap();
+        let Body::Tree(items) = view.body else {
+            panic!("expected a tree")
+        };
+        assert!(!items.iter().any(|item| item.key == "deploy:app.war"));
+        assert!(items.iter().any(|item| item.key == "deploy:show-hidden"));
+    }
+
+    #[test]
+    fn showing_hidden_deployments_clears_the_list() {
+        let host = host();
+        let mut state = config::load(ROOT);
+        state.hidden_deployments = vec!["app.war".into()];
+        config::save(ROOT, &state).unwrap();
+        let mut plugin = WildFly::default();
+        plugin
+            .handle(
+                OVERVIEW,
+                ViewEvent::Activate("deploy:show-hidden".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert!(config::load(ROOT).hidden_deployments.is_empty());
+    }
+
+    #[test]
     fn a_failed_view_deploy_error_is_not_swallowed() {
         let host = host();
         // No WildFly installed -> deployments/ missing. A double click on the
@@ -3036,6 +3409,67 @@ mod tests {
             host.notifications_with_actions().len(),
             1,
             "no second offer"
+        );
+    }
+
+    #[test]
+    fn the_config_view_names_the_selected_profile_in_the_open_button() {
+        let host = host();
+        let mut state = config::load(ROOT);
+        state.config.server_config = "standalone-full.xml".into();
+        config::save(ROOT, &state).unwrap();
+        let mut plugin = WildFly::default();
+        let view = plugin.render(CONFIG, None, &host.invocation()).unwrap();
+        let Body::Form(fields) = view.body else {
+            panic!("expected a form")
+        };
+        assert!(!fields.iter().any(|field| field.key == "serverConfigPath"));
+        let open = view
+            .toolbar
+            .iter()
+            .find(|button| button.id == "open-server-config")
+            .expect("the open button");
+        assert!(open.label.contains("standalone-full.xml"), "{open:?}");
+    }
+
+    #[test]
+    fn an_external_profile_is_edited_through_a_copy_in_the_project() {
+        let host = host();
+        let mut state = config::load(ROOT);
+        state.config.home = "/opt/wildfly".into();
+        state.config.server_config = "standalone-full.xml".into();
+        config::save(ROOT, &state).unwrap();
+        let paths = config::paths(ROOT, &state.config).unwrap();
+        let profile = config::server_config_path(&paths, &state.config);
+        host.add_external_file(&profile, "<server/>");
+        host.on_process("cp", |_args, _| Ok(process_ok()));
+        let mut plugin = WildFly::default();
+        let out = plugin
+            .run_command("open-server-config", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(out.contains("outside the project"), "{out}");
+        // The editor got a copy inside the project, not the external file.
+        let mirror = config::load(ROOT).profile_mirror.expect("the mirror");
+        assert!(mirror.temp.starts_with(ROOT), "{}", mirror.temp);
+        assert_eq!(mirror.target, profile);
+        assert_eq!(host.editor_text(), "<server/>");
+
+        // Saving the copy copies it back to the real file.
+        host.open_editor(&mirror.temp, "xml", "<server port=\"9999\"/>", &[]);
+        plugin.handle_events(
+            &[Event::FileSaved(mirror.temp.clone())],
+            &host.invocation(),
+        );
+        let copied = host
+            .process_runs()
+            .into_iter()
+            .find(|run| run.program == "cp")
+            .expect("cp was run");
+        assert_eq!(copied.args, [mirror.temp.clone(), profile.clone()]);
+        assert_eq!(
+            config::load(ROOT).profile_mirror.unwrap().synced,
+            config::content_hash("<server port=\"9999\"/>")
         );
     }
 
@@ -3388,6 +3822,37 @@ mod tests {
             .run_command("deploy", &host.invocation(), None)
             .unwrap_err();
         assert!(format!("{error:?}").contains("app.war"));
+    }
+
+    #[test]
+    fn the_toolbar_follows_the_server_status() {
+        let host = host();
+        let mut plugin = WildFly::default();
+        config::set_status(ROOT, config::Status::Running);
+        let view = plugin.render(OVERVIEW, None, &host.invocation()).unwrap();
+        let enabled = |id: &str| {
+            view.toolbar
+                .iter()
+                .find(|button| button.id == id)
+                .unwrap_or_else(|| panic!("no {id} button"))
+                .enabled
+        };
+        assert!(!enabled("run"), "a running server cannot be started again");
+        assert!(!enabled("debug"));
+        assert!(enabled("stop"));
+
+        config::set_status(ROOT, config::Status::Stopped);
+        let view = plugin.render(OVERVIEW, None, &host.invocation()).unwrap();
+        let enabled = |id: &str| {
+            view.toolbar
+                .iter()
+                .find(|button| button.id == id)
+                .unwrap_or_else(|| panic!("no {id} button"))
+                .enabled
+        };
+        assert!(enabled("run"));
+        assert!(enabled("debug"));
+        assert!(!enabled("stop"), "a stopped server has nothing to stop");
     }
 
     #[test]

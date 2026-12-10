@@ -117,6 +117,21 @@ impl Default for Profile {
     }
 }
 
+/// A standalone profile outside the project opened for editing through a copy
+/// in the plugin's directory: the IDE only opens project/plugin files, so the
+/// copy is edited and `target` is updated when it is saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileMirror {
+    /// The copy opened in the editor (inside the plugin directory).
+    pub temp: String,
+    /// The real standalone*.xml it is copied back to.
+    pub target: String,
+    /// Hash of the content last written to `target`, so an unchanged save
+    /// does not copy again.
+    pub synced: String,
+}
+
 impl Config {
     /// Defaults for a new project. The port offset is derived from the root so
     /// two projects opened together never fight over 8080/9990/8787.
@@ -229,6 +244,12 @@ pub struct State {
     pub profiles: BTreeMap<String, Profile>,
     /// Name of the profile whose settings are in `config`/`artifact*` right now.
     pub active_profile: Option<String>,
+    /// Deployment entries the user removed: hidden from the WildFly view even
+    /// while old server.log lines (or marker files that could not be deleted)
+    /// still mention them.
+    pub hidden_deployments: Vec<String>,
+    /// External standalone profile currently edited through a local copy.
+    pub profile_mirror: Option<ProfileMirror>,
 }
 
 impl State {
@@ -331,6 +352,11 @@ pub fn fnv1a(text: &str) -> u64 {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     hash
+}
+
+/// Stable short hash of text, used to notice that a mirrored profile was saved.
+pub fn content_hash(text: &str) -> String {
+    format!("{:016x}", fnv1a(text))
 }
 
 pub fn is_windows(root: &str) -> bool {
@@ -610,8 +636,9 @@ pub fn java_args(config: &Config, paths: &Paths, debug: bool, windows: bool) -> 
     args
 }
 
-/// `jboss-cli :shutdown` argv (uses `process:java`, already approved).
-pub fn shutdown_args(config: &Config, paths: &Paths) -> Vec<String> {
+/// `jboss-cli` argv for one management command (uses `process:java`, already
+/// approved).
+fn cli_args(config: &Config, paths: &Paths, command: &str) -> Vec<String> {
     vec![
         "-jar".into(),
         paths.jboss_modules.clone(),
@@ -624,8 +651,19 @@ pub fn shutdown_args(config: &Config, paths: &Paths) -> Vec<String> {
             normalize_bind(&config.bind_address),
             config.management_port
         ),
-        "--command=:shutdown".into(),
+        format!("--command={command}"),
     ]
+}
+
+/// `jboss-cli :shutdown` argv.
+pub fn shutdown_args(config: &Config, paths: &Paths) -> Vec<String> {
+    cli_args(config, paths, ":shutdown")
+}
+
+/// `jboss-cli undeploy <artifact>` argv: removes the deployment from a running
+/// server (the scanner files are deleted separately).
+pub fn undeploy_args(config: &Config, paths: &Paths, artifact: &str) -> Vec<String> {
+    cli_args(config, paths, &format!("undeploy \"{artifact}\""))
 }
 
 fn normalize_bind(bind: &str) -> &str {

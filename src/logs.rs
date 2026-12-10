@@ -400,7 +400,9 @@ pub struct DeployState {
     pub detail: String,
 }
 
-const MARKERS: &[(&str, &str)] = &[
+/// Suffixes WildFly's deployment scanner writes next to an artifact, and the
+/// label each one means.
+pub const MARKERS: &[(&str, &str)] = &[
     (".failed", "Falhou"),
     (".isdeploying", "Implantando"),
     (".deployed", "Implantado"),
@@ -413,13 +415,15 @@ const MARKERS: &[(&str, &str)] = &[
 
 pub fn deploy_states(paths: &Paths, lines: &[LogLine]) -> Vec<DeployState> {
     let mut states: Vec<DeployState> = Vec::new();
+    let mut from_marker: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Ok(entries) = host::fs::read_dir(&paths.deployments) {
         for entry in entries {
             let name = entry.name;
             if let Some((suffix, label)) = MARKERS.iter().find(|(suffix, _)| name.ends_with(suffix))
             {
                 let artifact = name[..name.len() - suffix.len()].to_owned();
-                push_state(
+                from_marker.insert(artifact.clone());
+                push_marker(
                     &mut states,
                     DeployState {
                         artifact,
@@ -432,7 +436,7 @@ pub fn deploy_states(paths: &Paths, lines: &[LogLine]) -> Vec<DeployState> {
                 .iter()
                 .any(|ext| name.ends_with(&format!(".{ext}")))
             {
-                push_state(
+                push_marker(
                     &mut states,
                     DeployState {
                         artifact: name.clone(),
@@ -444,6 +448,10 @@ pub fn deploy_states(paths: &Paths, lines: &[LogLine]) -> Vec<DeployState> {
             }
         }
     }
+    // The scanner's marker files are the current state of a deployment, so a
+    // log event only adds its detail to them. For artifacts that exist only in
+    // the log, the LAST event wins: an old "failed" must not outlive a newer
+    // successful deployment of the same artifact.
     for event in deploy_events(lines) {
         if event.artifact.is_empty() {
             continue;
@@ -453,30 +461,35 @@ pub fn deploy_states(paths: &Paths, lines: &[LogLine]) -> Vec<DeployState> {
             DeployKind::Failed => "Falhou",
             DeployKind::Undeployed => "Removido",
         };
-        push_state(
-            &mut states,
-            DeployState {
-                artifact: event.artifact.clone(),
-                state: label.into(),
-                context: event.context.clone(),
-                detail: event.message.clone(),
-                ..DeployState::default()
-            },
-        );
+        if from_marker.contains(&event.artifact) {
+            if let Some(existing) = states.iter_mut().find(|s| s.artifact == event.artifact) {
+                if !event.message.is_empty() {
+                    existing.detail = event.message.clone();
+                }
+                if existing.context.is_empty() {
+                    existing.context = event.context.clone();
+                }
+            }
+            continue;
+        }
+        states.retain(|s| s.artifact != event.artifact);
+        states.push(DeployState {
+            artifact: event.artifact.clone(),
+            state: label.into(),
+            context: event.context.clone(),
+            detail: event.message.clone(),
+        });
     }
     states.sort_by(|a, b| a.artifact.cmp(&b.artifact));
     states
 }
 
-fn push_state(states: &mut Vec<DeployState>, mut incoming: DeployState) {
+/// Merges two marker files of the same artifact: a failed deploy must not be
+/// hidden by a stale `.deployed`.
+fn push_marker(states: &mut Vec<DeployState>, incoming: DeployState) {
     if let Some(existing) = states.iter_mut().find(|s| s.artifact == incoming.artifact) {
-        if incoming.context.is_empty() {
-            incoming.context = existing.context.clone();
-        }
         if existing.state == "Pendente" || incoming.state == "Falhou" {
             *existing = incoming;
-        } else {
-            existing.context = incoming.context;
         }
     } else {
         states.push(incoming);
@@ -577,7 +590,7 @@ Hibernate: select u.id from users u where u.name=?
             state: "Pendente".into(),
             ..DeployState::default()
         }];
-        push_state(
+        push_marker(
             &mut states,
             DeployState {
                 artifact: "app.war".into(),
@@ -588,5 +601,37 @@ Hibernate: select u.id from users u where u.name=?
         );
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].state, "Implantado");
+    }
+
+    #[test]
+    fn a_later_success_replaces_an_earlier_failure_in_the_log() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let paths =
+            crate::config::paths("/proj", &crate::config::Config::for_root("/proj")).unwrap();
+        let lines = parse_log(
+            "2026-11-25 10:00:00,000 ERROR [org.jboss.as.server.deployment] (t) WFLYUT0022: Failed to deploy \"app.ear\"\n\
+             2026-11-25 10:01:00,000 INFO  [org.jboss.as.server.deployment] (t) WFLYUT0021: Deployed \"app.ear\" (runtime-name : \"app.ear\")\n",
+        );
+        let states = deploy_states(&paths, &lines);
+        assert_eq!(states.len(), 1, "{states:#?}");
+        assert_eq!(states[0].state, "Implantado");
+    }
+
+    #[test]
+    fn a_marker_state_is_only_enriched_by_the_log() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let paths =
+            crate::config::paths("/proj", &crate::config::Config::for_root("/proj")).unwrap();
+        host.add_external_file(&format!("{}/app.ear.deployed", paths.deployments), "");
+        let lines = parse_log(
+            "2026-11-25 10:00:00,000 ERROR [org.jboss.as.server.deployment] (t) WFLYUT0022: Failed to deploy \"app.ear\"\n",
+        );
+        let states = deploy_states(&paths, &lines);
+        assert_eq!(states.len(), 1, "{states:#?}");
+        assert_eq!(
+            states[0].state, "Implantado",
+            "an old log line must not override the scanner's current marker"
+        );
+        assert!(states[0].detail.contains("Failed to deploy"));
     }
 }
