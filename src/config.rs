@@ -606,7 +606,7 @@ pub fn java_args(config: &Config, paths: &Paths, debug: bool, windows: bool) -> 
             args.push("-XX:+StartAttachListener".into());
         }
         args.push(format!(
-            "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:{}",
+            "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:{}",
             config.debug_port
         ));
     }
@@ -784,6 +784,11 @@ mod tests {
             debug
                 .iter()
                 .any(|a| a.contains("jdwp") && a.contains(&config.debug_port.to_string()))
+        );
+        // Debug waits for the debugger (Remote JVM Debug) before booting.
+        assert!(
+            debug.iter().any(|a| a.contains("suspend=y")),
+            "{debug:?}"
         );
     }
 

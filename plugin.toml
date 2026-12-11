@@ -1,7 +1,7 @@
 id = "brunornasc.wildfly"
 name = "WildFly"
 version = "0.1.0"
-description = "Manage one isolated WildFly instance per project: versions, Run/Debug, deploy status, live server.log/queries.log and Hibernate SQL binding."
+description = "Manage one isolated WildFly instance per project: versions, Run/Debug through JDWP attach, deploy status, live server.log/queries.log and Hibernate SQL binding."
 authors = ["Bruno Rodrigues <brunornasc@gmail.com>"]
 license = "Apache-2.0"
 change-notes = "0.1.0 — first release."

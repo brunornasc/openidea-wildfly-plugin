@@ -931,10 +931,61 @@ impl WildFly {
         Ok(())
     }
 
+    /// Adds (or updates) a "Remote JVM Debug (WildFly)" configuration in the
+    /// project's `.openidea/run.toml`: the IDE's Java debugger cannot attach by
+    /// itself, so after Debug the user only clicks that configuration in the
+    /// Run widget. Only the marked block is rewritten; the rest of the file is
+    /// kept exactly as it was.
+    fn ensure_remote_debug_config(
+        project: &openidea_plugin::host::Project,
+        port: u16,
+    ) -> Result<(), Error> {
+        const START: &str =
+            "# >>> wildfly-remote-debug (managed by the WildFly plugin; edits are overwritten)";
+        const END: &str = "# <<< wildfly-remote-debug";
+        const PATH: &str = ".openidea/run.toml";
+        let existing = project.read_file(PATH).unwrap_or_default();
+        let mut text = String::new();
+        if existing.contains(START) {
+            let mut inside = false;
+            for line in existing.lines() {
+                if line.trim() == START {
+                    inside = true;
+                } else if inside && line.trim() == END {
+                    inside = false;
+                } else if !inside {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+        } else {
+            text = existing.clone();
+        }
+        if !text.trim().is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "{START}\n\
+             [[configurations]]\n\
+             id = \"wildfly-remote-debug\"\n\
+             name = \"Remote JVM Debug (WildFly)\"\n\
+             kind = \"remote-jvm\"\n\
+             params = {{ mode = \"attach\", host = \"127.0.0.1\", port = \"{port}\", jdk = \"9\" }}\n\
+             {END}\n"
+        ));
+        if existing == text {
+            return Ok(());
+        }
+        project.write_file(PATH, &text)
+    }
+
     /// Starts the server through the IDE's Run/Debug flow, falling back to a
     /// host-owned terminal session when the run configuration has not been
     /// detected yet (projects without one of the marker files).
-    fn launch(&mut self, _ctx: &Invocation, root: &str, debug: bool) -> Result<String, Error> {
+    fn launch(&mut self, ctx: &Invocation, root: &str, debug: bool) -> Result<String, Error> {
         let state = config::load(root);
         let paths = config::paths(root, &state.config)?;
         if !versions::available(&paths) {
@@ -943,12 +994,22 @@ impl WildFly {
                 &[("version", &state.config.version)],
             )));
         }
-        self.run_before_launch(_ctx, root, &state)?;
+        self.run_before_launch(ctx, root, &state)?;
         let id = if debug { DEBUG_CONFIG } else { RUN_CONFIG };
-        let started = host::start_run(id, &[], debug);
+        // The IDE's Java debugger cannot launch this server (it starts only
+        // Application/Spring Boot configurations, or attaches to a JDWP agent).
+        // Debug therefore starts the debug configuration as a normal run: its
+        // arguments carry the JDWP agent with suspend=y, and the ready-made
+        // Remote JVM Debug configuration is what attaches to it.
+        if debug && let Some(project) = ctx.project() {
+            let _ = Self::ensure_remote_debug_config(&project, state.config.debug_port);
+        }
+        let started = host::start_run(id, &[], false);
+        let mut fallback = false;
         let run_id = match started {
             Ok(run_id) => run_id,
             Err(error) => {
+                fallback = true;
                 let args =
                     config::java_args(&state.config, &paths, debug, config::is_windows(root));
                 let title = if debug {
@@ -976,6 +1037,16 @@ impl WildFly {
                 run_id
             }
         };
+        if debug && !fallback {
+            notify(
+                NotificationLevel::Info,
+                "WildFly",
+                &i18n::tf(
+                    "WildFly is waiting for the debugger on 127.0.0.1:{port}. Start the 'Remote JVM Debug (WildFly)' configuration in the Run widget to attach and hit breakpoints.",
+                    &[("port", &state.config.debug_port.to_string())],
+                ),
+            );
+        }
         config::remember_run(&run_id, root);
         let state = config::set_status(root, config::Status::Starting);
         self.update_status_item(Some(&state));
@@ -993,6 +1064,13 @@ impl WildFly {
             None,
         )?;
         if out.status != Some(0) {
+            // A JVM waiting at the JDWP handshake (Debug with suspend=y) has no
+            // management interface yet: jboss-cli cannot reach it.
+            if state.status == config::Status::Starting {
+                return Err(Error::Failed(i18n::t(
+                    "The server is waiting for the debugger to attach, so jboss-cli cannot reach it. Attach the debugger, or stop the run in the Run tool window.",
+                )));
+            }
             return Err(Error::Failed(i18n::tf(
                 "jboss-cli could not stop the server: {error}",
                 &[("error", &first_line(&out.stderr))],
@@ -2751,6 +2829,53 @@ mod tests {
                 .keys()
                 .any(|k| k.starts_with(config::RUN_PREFIX))
         );
+    }
+
+    #[test]
+    fn debug_starts_the_debug_configuration_with_jdwp_without_a_debug_session() {
+        let host = host();
+        installed_files(&host, config::DEFAULT_VERSION);
+        let mut plugin = WildFly::default();
+        let configs = plugin.launch_configurations(ROOT);
+        host.set_run_configurations(configs.iter().map(|c| c.config.clone()).collect());
+        let debug = configs
+            .iter()
+            .find(|c| c.config.id == DEBUG_CONFIG)
+            .expect("the debug configuration");
+        assert!(debug.config.args.iter().any(|a| a.contains("jdwp")));
+
+        plugin
+            .run_command("debug", &host.invocation(), None)
+            .unwrap();
+        let runs = host.configuration_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].1, DEBUG_CONFIG);
+        assert!(
+            !runs[0].3,
+            "the Java debugger cannot launch the server: it runs normally with JDWP"
+        );
+        assert!(
+            host.notifications()
+                .iter()
+                .any(|n| n.body.contains("Remote JVM Debug")),
+            "the user is told how to attach: {:?}",
+            host.notifications()
+        );
+        // The attach configuration is ready in the project's Run widget.
+        let project = host.invocation().project().unwrap();
+        let saved = project.read_file(".openidea/run.toml").unwrap();
+        let port = config::load(ROOT).config.debug_port;
+        assert!(saved.contains("kind = \"remote-jvm\""), "{saved}");
+        assert!(saved.contains(&format!("port = \"{port}\"")), "{saved}");
+        // Updating the port rewrites only the managed block.
+        WildFly::ensure_remote_debug_config(&project, 4321).unwrap();
+        let updated = project.read_file(".openidea/run.toml").unwrap();
+        assert_eq!(
+            updated.matches("[[configurations]]").count(),
+            1,
+            "a single managed block: {updated}"
+        );
+        assert!(updated.contains("port = \"4321\""), "{updated}");
     }
 
     #[test]

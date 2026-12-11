@@ -69,20 +69,37 @@ Run/Debug pair for every other saved profile:
 | id | name | effect |
 | --- | --- | --- |
 | `wildfly-run` | `WildFly <version> (Run)` | starts `java … org.jboss.as.standalone` |
-| `wildfly-debug` | `WildFly <version> (Debug)` | the same command + `-agentlib:jdwp=…` and `Debugger::Launch { language: "java" }` |
+| `wildfly-debug` | `WildFly <version> (Debug)` | the same command + `-agentlib:jdwp=…,suspend=y`; the debugger attaches to that port |
 | `wildfly-profile-<slug>-run` / `-debug` | `<profile> (Run/Debug)` | the same, for an imported profile that is not active |
 
-- `WildFly: Run` → `host::start_run("wildfly-run", …, false)`;
-  `WildFly: Debug` → `host::start_run("wildfly-debug", …, true)`, integrated
-  with the IDE's Run/Debug tool window (Stop, Rerun, console, and highlighting
-  of `ERROR`/`WARN`/`WFLY*` codes).
+- `WildFly: Run` → `host::start_run("wildfly-run", …, false)`.
+- `WildFly: Debug` → `host::start_run("wildfly-debug", …, false)`: the IDE's
+  Java debugger cannot launch a WildFly server (it starts only Application /
+  Spring Boot configurations, or attaches to a JDWP agent), so Debug starts the
+  server exactly as Run would, but with the JDWP agent in its arguments.
 - If the configuration has not been detected yet (no `pom.xml`,
   `build.gradle`, `build.gradle.kts`, `build.xml`, `wildfly.json` or `.wildfly`
   in the root), the command falls back to a host-owned terminal session that
   survives idle reclaim.
 - `run-exited` / `terminal-exited` events update the project's status.
-- Debug opens JDWP on `127.0.0.1:<debug_port>`; if the IDE's Java debugger is
-  not installed, use _Remote JVM Debug_ on that port.
+
+#### Debugging, step by step
+
+1. Click **Debug**. The server starts with
+   `-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:<debug_port>`
+   and the JVM **waits for the debugger** before booting WildFly.
+2. The plugin writes (or updates) the **Remote JVM Debug (WildFly)**
+   configuration in `.openidea/run.toml` - host `127.0.0.1`, this project's
+   JDWP port - so nothing has to be configured by hand, and notifies the port.
+3. Start **Remote JVM Debug (WildFly)** in the Run widget: the debugger
+   attaches, the server boots and breakpoints hit - including during boot,
+   since the JVM waited.
+4. While it waits, stop it from the Run tool window: a JVM suspended at the
+   JDWP handshake has no management interface, so `jboss-cli` (the plugin's
+   Stop) cannot reach it (the plugin says so instead of a cryptic error).
+
+Only the marked block of `run.toml` is managed by the plugin; the rest of the
+file is kept exactly as it was.
 
 ### 3. Status and deployment
 
