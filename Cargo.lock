@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-brunornasc-wildfly"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "openidea-plugin",
  "quick-xml",

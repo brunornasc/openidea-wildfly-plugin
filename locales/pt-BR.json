@@ -1,6 +1,6 @@
 {
   "Manage one isolated WildFly instance per project: versions, Run/Debug, deploy status, live server.log/queries.log and Hibernate SQL binding.": "Gerencie uma instância isolada do WildFly por projeto: versões, Run/Debug, status de deploy, server.log/queries.log ao vivo e binding de SQL do Hibernate.",
-  "0.1.0 — first release.": "0.1.0 — primeira versão.",
+  "0.2.0 — JDWP debug attach, IntelliJ profile import, standalone.sh boot parity and SQL binding fixes.": "0.2.0 — debug por JDWP, importação de perfis do IntelliJ, boot igual ao standalone.sh e correções no binding de SQL.",
   "WildFly": "WildFly",
   "Logs": "Logs",
   "Errors": "Erros",
