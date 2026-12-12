@@ -786,10 +786,7 @@ mod tests {
                 .any(|a| a.contains("jdwp") && a.contains(&config.debug_port.to_string()))
         );
         // Debug waits for the debugger (Remote JVM Debug) before booting.
-        assert!(
-            debug.iter().any(|a| a.contains("suspend=y")),
-            "{debug:?}"
-        );
+        assert!(debug.iter().any(|a| a.contains("suspend=y")), "{debug:?}");
     }
 
     #[test]

@@ -173,6 +173,8 @@
   "{path} is outside the project: editing a copy inside the project; it is copied back when you save it.": "{path} está fora do projeto: editando uma cópia dentro do projeto; ela é copiada de volta quando você salvar.",
   "Saved back to {path}.": "Salvo de volta em {path}.",
   "Could not save back to {path}: {error}": "Não foi possível salvar de volta em {path}: {error}",
+  "the copy did not succeed (exit status {status}): {detail}": "a cópia não foi concluída (status de saída {status}): {detail}",
+  "killed by a signal": "encerrado por um sinal",
   "The server is waiting for the debugger to attach, so jboss-cli cannot reach it. Attach the debugger, or stop the run in the Run tool window.": "O servidor está esperando o debugger anexar, então o jboss-cli não consegue alcançá-lo. Anexe o debugger ou pare a execução na Run tool window.",
   "Grant the project.write capability in Settings › Plugins to edit the profile through a copy inside the project.": "Conceda a capacidade project.write em Settings › Plugins para editar o perfil através de uma cópia dentro do projeto.",
   "WildFly: export to IntelliJ": "WildFly: exportar para o IntelliJ",

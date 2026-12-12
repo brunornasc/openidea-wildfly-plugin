@@ -44,6 +44,9 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
     let mut queries: Vec<Query> = Vec::new();
     let mut current: Option<Query> = None;
     let mut binds_seen = false;
+    // Parenthesis depth of the statement being gathered, so a formatted
+    // subquery is not mistaken for a new statement.
+    let mut depth = 0usize;
     for (i, raw) in text.lines().enumerate() {
         let clean = clean_line(raw);
         if let Some(bind) = bind_line(&clean) {
@@ -54,15 +57,24 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
             continue;
         }
         let from_sql_logger = is_sql_log_line(raw);
-        let starts = sql_start(&clean);
+        // Only a line at the top level starts a statement: a formatted
+        // `select` inside parentheses (`exists (`/`in (` ...) is a subquery
+        // that belongs to the statement being gathered. After the binds the
+        // statement is complete, so a new one may start even if the depth
+        // accounting was thrown off by an unbalanced line.
+        let starts = (depth == 0 || binds_seen) && sql_start(&clean);
         // `from User u ...` alone is a valid JPQL query, but inside a
         // formatted statement `from` is just another continuation line.
         let clause = sql_clause(&clean);
+        // Counted before `clean` is moved into a new Query.
+        let opens = clean.matches('(').count();
+        let closes = clean.matches(')').count();
         if starts || (clause && (current.is_none() || binds_seen)) {
             if let Some(query) = current.take() {
                 queries.push(query);
             }
             binds_seen = false;
+            depth = 0;
             current = Some(Query {
                 id: queries.len(),
                 sql: clean,
@@ -72,7 +84,7 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
             });
         } else if current.is_some()
             && !binds_seen
-            && continuation_line(raw, &clean, from_sql_logger, clause)
+            && continuation_line(raw, &clean, from_sql_logger, clause || depth > 0)
         {
             let query = current.as_mut().expect("checked");
             query.sql.push(' ');
@@ -82,6 +94,10 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
             // discarded rather than appended to the wrong query.
             queries.extend(current.take());
             binds_seen = false;
+            depth = 0;
+        }
+        if current.is_some() {
+            depth = depth.saturating_add(opens).saturating_sub(closes);
         }
     }
     queries.extend(current);
@@ -719,6 +735,55 @@ binding parameter [2] as [INTEGER] - [null]
         assert!(parsed[0].sql.contains("u.id=?"));
         assert!(parsed[1].sql.starts_with("select u1_0.id"));
         assert_eq!(parsed[1].binds.len(), 1);
+    }
+
+    #[test]
+    fn formatted_exists_subquery_stays_in_its_statement() {
+        let text = "\
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1) select
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1)     u.id,
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1) from
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1)     users u
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1) where exists (
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1) select
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1)     1
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1) from orders o
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1) where o.user_id=u.id
+2026-11-26 14:00:01,001 DEBUG [org.hibernate.SQL] (default task-1) )
+2026-11-26 14:00:01,002 DEBUG [org.hibernate.SQL] (default task-1) select
+2026-11-26 14:00:01,002 DEBUG [org.hibernate.SQL] (default task-1)     2
+";
+        let parsed = parse_queries(text);
+        // The nested SELECT belongs to the first statement; the next
+        // top-level SELECT starts the second one.
+        assert_eq!(parsed.len(), 2, "{parsed:#?}");
+        assert_eq!(
+            parsed[0].sql,
+            "select u.id, from users u where exists ( select 1 from orders o where o.user_id=u.id )"
+        );
+        assert_eq!(parsed[1].sql, "select 2");
+    }
+
+    #[test]
+    fn formatted_in_subquery_is_one_statement() {
+        let text = "\
+Hibernate: select
+    u.id
+from users u
+where u.id in (
+select
+    o.user_id
+from orders o
+)
+binding parameter [1] as [BIGINT] - [7]
+";
+        let parsed = parse_queries(text);
+        assert_eq!(parsed.len(), 1, "{parsed:#?}");
+        assert_eq!(
+            parsed[0].sql,
+            "select u.id from users u where u.id in ( select o.user_id from orders o )"
+        );
+        assert_eq!(parsed[0].binds.len(), 1);
     }
 
     #[test]

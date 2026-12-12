@@ -687,7 +687,23 @@ impl WildFly {
             } else {
                 ("cp", vec![mirror.temp.clone(), mirror.target.clone()])
             };
-            host::run_command(&Command::new(program).args(args), None, None).map(|_| ())
+            host::run_command(&Command::new(program).args(args), None, None).and_then(|out| {
+                // The SDK returns Ok for any executed process: `cp`/`cmd /c copy`
+                // report failures only in the exit status. A nonzero status must
+                // stay an error so `synced` keeps the old hash and the next save
+                // retries instead of silently keeping the stale configuration.
+                if out.status == Some(0) {
+                    return Ok(());
+                }
+                let status = out.status.map_or_else(
+                    || i18n::t("killed by a signal"),
+                    |status| status.to_string(),
+                );
+                Err(Error::Failed(i18n::tf(
+                    "the copy did not succeed (exit status {status}): {detail}",
+                    &[("status", &status), ("detail", &first_line(&out.stderr))],
+                )))
+            })
         };
         match result {
             Ok(()) => {
@@ -1347,7 +1363,11 @@ impl WildFly {
         // 3. Hide it: an old log tail (or a marker that could not be deleted)
         // would bring the entry right back.
         let mut state = config::load(root);
-        if !state.hidden_deployments.iter().any(|hidden| hidden == &name) {
+        if !state
+            .hidden_deployments
+            .iter()
+            .any(|hidden| hidden == &name)
+        {
             state.hidden_deployments.push(name.clone());
         }
         config::save(root, &state)?;
@@ -2009,8 +2029,7 @@ impl Views for WildFly {
                     ViewEvent::Activate(key) | ViewEvent::Select(key)
                         if key.starts_with("deploy:") && key != "deploy:action" =>
                     {
-                        if let Err(error) =
-                            self.remove_deployment(&root, &key["deploy:".len()..])
+                        if let Err(error) = self.remove_deployment(&root, &key["deploy:".len()..])
                             && !matches!(error, Error::Cancelled)
                         {
                             notify(NotificationLevel::Error, "WildFly", &error.to_string());
@@ -2321,7 +2340,12 @@ impl WildFly {
             ("configure", "Configure", Some("settings"), true),
             ("import-idea", "Import .idea", Some("folder"), true),
             ("export-idea", "Export .idea", Some("upload"), true),
-            ("choose-profile", "Choose configuration", Some("folder"), true),
+            (
+                "choose-profile",
+                "Choose configuration",
+                Some("folder"),
+                true,
+            ),
             ("choose-server-config", "Server profile", Some("file"), true),
         ] {
             let mut button = Button::new(id, &i18n::t(label)).enabled(enabled);
@@ -2676,13 +2700,12 @@ impl WildFly {
                 match message["source"].as_str().unwrap_or("server") {
                     "queries" => {
                         let path = self.query_source(&paths);
-                        let offset = host::fs::stat(&path)
-                            .map(|s| s.size as usize)
-                            .unwrap_or(0);
+                        let offset = host::fs::stat(&path).map(|s| s.size as usize).unwrap_or(0);
                         let line_no = logs::read_text(&path, tail_lines())
                             .map(|t| t.lines().count())
                             .unwrap_or(0);
-                        self.query_floor.insert(root.clone(), (path, offset, line_no));
+                        self.query_floor
+                            .insert(root.clone(), (path, offset, line_no));
                         self.parsed_queries.clear();
                         post(&json!({ "op": "cleared", "source": "queries" }))?;
                     }
@@ -2954,6 +2977,88 @@ mod tests {
                 "/work/app/target/app.war",
                 "/opt/wildfly/standalone/deployments/app.war"
             ]
+        );
+    }
+
+    /// A mirror opened for an external profile, with the editor holding
+    /// `content` and `synced` being the hash last written to the target.
+    fn profile_mirror(host: &MockHost, content: &str, synced: &str) -> (String, String) {
+        let temp = config::join(ROOT, ".wildfly-edit-standalone.xml");
+        let target = "/opt/wildfly/standalone/configuration/standalone.xml".to_owned();
+        host.add_file(&temp, content);
+        let mut state = config::load(ROOT);
+        state.profile_mirror = Some(config::ProfileMirror {
+            temp: temp.clone(),
+            target: target.clone(),
+            synced: synced.to_owned(),
+        });
+        config::save(ROOT, &state).unwrap();
+        (temp, target)
+    }
+
+    #[test]
+    fn failed_profile_mirror_copy_keeps_the_unsynced_hash() {
+        let host = host();
+        let old = config::content_hash("<server>old</server>");
+        let (temp, _target) = profile_mirror(&host, "<server>new</server>", &old);
+        host.on_process("cp", |_args, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "cp: cannot create regular file: Permission denied".into(),
+            })
+        });
+        let mut plugin = WildFly::default();
+        plugin.sync_profile_mirror(&temp, &host.invocation());
+        // The copy failed: the hash stays unsynced and the user sees why.
+        assert_eq!(config::load(ROOT).profile_mirror.unwrap().synced, old);
+        let notifications = host.notifications();
+        assert!(
+            notifications
+                .iter()
+                .any(|n| n.body.contains("Permission denied")),
+            "{notifications:?}"
+        );
+        assert!(
+            !notifications.iter().any(|n| n.body.contains("Saved back")),
+            "{notifications:?}"
+        );
+        // Saving the same content again retries the copy instead of assuming it
+        // was synced.
+        plugin.sync_profile_mirror(&temp, &host.invocation());
+        assert_eq!(
+            host.process_runs()
+                .iter()
+                .filter(|run| run.program == "cp")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn successful_profile_mirror_copy_updates_the_hash() {
+        let host = host();
+        let old = config::content_hash("<server>old</server>");
+        let (temp, _target) = profile_mirror(&host, "<server>new</server>", &old);
+        host.on_process("cp", |_args, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WildFly::default();
+        plugin.sync_profile_mirror(&temp, &host.invocation());
+        assert_eq!(
+            config::load(ROOT).profile_mirror.unwrap().synced,
+            config::content_hash("<server>new</server>")
+        );
+        assert!(
+            host.notifications()
+                .iter()
+                .any(|n| n.body.contains("Saved back")),
+            "{:?}",
+            host.notifications()
         );
     }
 
@@ -3415,11 +3520,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            plugin.cursors.get(&format!("{ROOT}|server.log")).unwrap().offset,
+            plugin
+                .cursors
+                .get(&format!("{ROOT}|server.log"))
+                .unwrap()
+                .offset,
             text.len()
         );
         assert_eq!(
-            plugin.cursors.get(&format!("{ROOT}|queries.log")).unwrap().offset,
+            plugin
+                .cursors
+                .get(&format!("{ROOT}|queries.log"))
+                .unwrap()
+                .offset,
             7,
             "another tab keeps its position"
         );
@@ -3582,10 +3695,7 @@ mod tests {
 
         // Saving the copy copies it back to the real file.
         host.open_editor(&mirror.temp, "xml", "<server port=\"9999\"/>", &[]);
-        plugin.handle_events(
-            &[Event::FileSaved(mirror.temp.clone())],
-            &host.invocation(),
-        );
+        plugin.handle_events(&[Event::FileSaved(mirror.temp.clone())], &host.invocation());
         let copied = host
             .process_runs()
             .into_iter()
