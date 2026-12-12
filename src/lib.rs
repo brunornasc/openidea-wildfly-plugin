@@ -3186,6 +3186,29 @@ mod tests {
     }
 
     #[test]
+    fn bind_query_command_keeps_quoted_parenthesis_statements_separate() {
+        let host = host();
+        server_log(
+            &host,
+            config::DEFAULT_VERSION,
+            "2026-11-25 10:00:00,000 DEBUG [org.hibernate.SQL] (t) select '(' as label\n2026-11-25 10:00:01,000 DEBUG [org.hibernate.SQL] (t) select 2\n",
+        );
+        let mut plugin = WildFly::default();
+        let sql = plugin
+            .run_command("bind-query", &host.invocation(), Some("0"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sql, "select '(' as label");
+        assert_eq!(host.clipboard().as_deref(), Some(sql.as_str()));
+        // The second statement is still there, not swallowed into the first.
+        let second = plugin
+            .run_command("bind-query", &host.invocation(), Some("1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, "select 2");
+    }
+
+    #[test]
     fn versions_command_sets_a_per_project_version() {
         let host = host();
         let mut plugin = WildFly::default();

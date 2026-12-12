@@ -32,6 +32,58 @@ pub struct NativeQuery {
     pub note: String,
 }
 
+/// Lexical state of the statement being gathered, so only *syntactic*
+/// parentheses count towards the subquery depth. A `'('` inside a string
+/// literal, `--` line comment or `/* block */` comment is not a subquery.
+/// The state continues across physical log lines of one formatted statement.
+#[derive(Default)]
+struct LexState {
+    quote: Option<char>,
+    block_comment: bool,
+}
+
+impl LexState {
+    /// Counts the parentheses of `text` outside quotes/comments, advancing
+    /// the lexical state. Returns `(opens, closes)`.
+    fn count_parens(&mut self, text: &str) -> (usize, usize) {
+        let mut opens = 0;
+        let mut closes = 0;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if let Some(quote) = self.quote {
+                if ch == quote {
+                    // SQL doubles the quote to escape it inside a literal.
+                    if chars.peek() == Some(&quote) {
+                        chars.next();
+                    } else {
+                        self.quote = None;
+                    }
+                }
+                continue;
+            }
+            if self.block_comment {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    self.block_comment = false;
+                }
+                continue;
+            }
+            match ch {
+                '\'' | '"' => self.quote = Some(ch),
+                '-' if chars.peek() == Some(&'-') => break, // rest of the line is a comment
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    self.block_comment = true;
+                }
+                '(' => opens += 1,
+                ')' => closes += 1,
+                _ => {}
+            }
+        }
+        (opens, closes)
+    }
+}
+
 /// Recognises the SQL/HQL lines Hibernate writes, in the several formats used
 /// by WildFly's bundled Hibernate versions.
 ///
@@ -47,6 +99,7 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
     // Parenthesis depth of the statement being gathered, so a formatted
     // subquery is not mistaken for a new statement.
     let mut depth = 0usize;
+    let mut lex = LexState::default();
     for (i, raw) in text.lines().enumerate() {
         let clean = clean_line(raw);
         if let Some(bind) = bind_line(&clean) {
@@ -66,15 +119,15 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
         // `from User u ...` alone is a valid JPQL query, but inside a
         // formatted statement `from` is just another continuation line.
         let clause = sql_clause(&clean);
-        // Counted before `clean` is moved into a new Query.
-        let opens = clean.matches('(').count();
-        let closes = clean.matches(')').count();
         if starts || (clause && (current.is_none() || binds_seen)) {
             if let Some(query) = current.take() {
                 queries.push(query);
             }
             binds_seen = false;
             depth = 0;
+            lex = LexState::default();
+            let (opens, closes) = lex.count_parens(&clean);
+            depth = depth.saturating_add(opens).saturating_sub(closes);
             current = Some(Query {
                 id: queries.len(),
                 sql: clean,
@@ -86,6 +139,8 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
             && !binds_seen
             && continuation_line(raw, &clean, from_sql_logger, clause || depth > 0)
         {
+            let (opens, closes) = lex.count_parens(&clean);
+            depth = depth.saturating_add(opens).saturating_sub(closes);
             let query = current.as_mut().expect("checked");
             query.sql.push(' ');
             query.sql.push_str(&clean);
@@ -95,9 +150,7 @@ pub fn parse_queries(text: &str) -> Vec<Query> {
             queries.extend(current.take());
             binds_seen = false;
             depth = 0;
-        }
-        if current.is_some() {
-            depth = depth.saturating_add(opens).saturating_sub(closes);
+            lex = LexState::default();
         }
     }
     queries.extend(current);
@@ -784,6 +837,59 @@ binding parameter [1] as [BIGINT] - [7]
             "select u.id from users u where u.id in ( select o.user_id from orders o )"
         );
         assert_eq!(parsed[0].binds.len(), 1);
+    }
+
+    #[test]
+    fn quoted_parenthesis_does_not_open_a_subquery() {
+        // Two independent SQL log events; the first has a '(' inside a string
+        // literal, which must not be counted as an open subquery.
+        let text = "\
+2026-11-25 10:00:00,000 DEBUG [org.hibernate.SQL] (t) select '(' as label
+2026-11-25 10:00:01,000 DEBUG [org.hibernate.SQL] (t) select 2
+";
+        let parsed = parse_queries(text);
+        assert_eq!(parsed.len(), 2, "{parsed:#?}");
+        assert_eq!(parsed[0].sql, "select '(' as label");
+        assert_eq!(parsed[1].sql, "select 2");
+        assert_eq!(bind_query(&parsed[0]), "select '(' as label");
+    }
+
+    #[test]
+    fn comments_and_escaped_quotes_do_not_count_parens() {
+        let cases = [
+            "select '(' as label -- ) unmatched in a line comment",
+            "select 'it''s (' as label",
+            "select \"quoted (\" as label",
+            "select 1 /* ( still a comment */ as n",
+        ];
+        for case in cases {
+            let text = format!(
+                "2026-11-25 10:00:00,000 DEBUG [org.hibernate.SQL] (t) {case}\n2026-11-25 10:00:01,000 DEBUG [org.hibernate.SQL] (t) select 2\n"
+            );
+            let parsed = parse_queries(&text);
+            assert_eq!(parsed.len(), 2, "{case}: {parsed:#?}");
+            assert_eq!(parsed[0].sql, case, "{parsed:#?}");
+            assert_eq!(parsed[1].sql, "select 2");
+        }
+    }
+
+    #[test]
+    fn block_comment_across_formatted_lines_keeps_parens_ignored() {
+        let text = "\
+Hibernate: select
+    u.id /* (
+    a comment that continues
+    ) */
+from users u
+select 2
+";
+        let parsed = parse_queries(text);
+        assert_eq!(parsed.len(), 2, "{parsed:#?}");
+        assert_eq!(
+            parsed[0].sql,
+            "select u.id /* ( a comment that continues ) */ from users u"
+        );
+        assert_eq!(parsed[1].sql, "select 2");
     }
 
     #[test]
